@@ -181,6 +181,77 @@ VPN_PROVIDERS = [
     ("AdGuard VPN", ("adguard vpn", "adguardvpn"), "https://adguard-vpn.com"),
 ]
 
+_AUTH_COOKIE_HINT_RE = re.compile(
+    r"(sess|auth|token|sid|jwt|login|user|account|id_token|remember|passport|key|cookie|credential)",
+    re.IGNORECASE,
+)
+_IGNORED_COOKIE_NAMES = {
+    "OptanonConsent", "OptanonAlertBoxClosed", "_ga", "_gid", "_gat", "_fbp", "_fbc",
+    "cf_clearance", "__cf_bm", "intercom-id", "mp_mixpanel", "amplitude_id",
+}
+_SERVICE_BRAND_ALIASES = {
+    "openai": ("ChatGPT", "https://chatgpt.com"),
+    "chatgpt": ("ChatGPT", "https://chatgpt.com"),
+    "anthropic": ("Claude", "https://claude.ai"),
+    "claude": ("Claude", "https://claude.ai"),
+    "perplexity": ("Perplexity", "https://www.perplexity.ai"),
+    "midjourney": ("Midjourney", "https://www.midjourney.com"),
+    "cursor": ("Cursor", "https://www.cursor.com"),
+    "github": ("GitHub", "https://github.com"),
+    "gitlab": ("GitLab", "https://gitlab.com"),
+    "canva": ("Canva", "https://www.canva.com"),
+    "figma": ("Figma", "https://www.figma.com"),
+    "adobe": ("Adobe", "https://account.adobe.com"),
+    "notion": ("Notion", "https://www.notion.so"),
+    "grammarly": ("Grammarly", "https://www.grammarly.com"),
+    "capcut": ("CapCut", "https://www.capcut.com"),
+    "steam": ("Steam", "https://store.steampowered.com"),
+    "steampowered": ("Steam", "https://store.steampowered.com"),
+    "epicgames": ("Epic Games", "https://www.epicgames.com"),
+    "roblox": ("Roblox", "https://www.roblox.com"),
+    "riotgames": ("Riot Games", "https://account.riotgames.com"),
+    "valorant": ("Valorant", "https://playvalorant.com"),
+    "ea": ("EA", "https://www.ea.com"),
+    "ubisoft": ("Ubisoft", "https://account.ubisoft.com"),
+    "playstation": ("PlayStation", "https://www.playstation.com"),
+    "xbox": ("Xbox", "https://www.xbox.com"),
+    "minecraft": ("Minecraft", "https://www.minecraft.net"),
+    "discord": ("Discord", "https://discord.com"),
+    "telegram": ("Telegram", "https://web.telegram.org"),
+    "instagram": ("Instagram", "https://www.instagram.com"),
+    "tiktok": ("TikTok", "https://www.tiktok.com"),
+    "twitter": ("X (Twitter)", "https://x.com"),
+    "x": ("X (Twitter)", "https://x.com"),
+    "reddit": ("Reddit", "https://www.reddit.com"),
+    "linkedin": ("LinkedIn", "https://www.linkedin.com"),
+    "facebook": ("Facebook", "https://www.facebook.com"),
+    "paypal": ("PayPal", "https://www.paypal.com"),
+    "microsoft": ("Microsoft", "https://account.microsoft.com"),
+    "live": ("Microsoft", "https://account.live.com"),
+    "google": ("Google", "https://accounts.google.com"),
+    "icloud": ("iCloud", "https://www.icloud.com"),
+    "dropbox": ("Dropbox", "https://www.dropbox.com"),
+    "mega": ("MEGA", "https://mega.nz"),
+    "duolingo": ("Duolingo", "https://www.duolingo.com"),
+    "coursera": ("Coursera", "https://www.coursera.org"),
+    "udemy": ("Udemy", "https://www.udemy.com"),
+    "chegg": ("Chegg", "https://www.chegg.com"),
+    "tradingview": ("TradingView", "https://www.tradingview.com"),
+    "binance": ("Binance", "https://www.binance.com"),
+    "coinbase": ("Coinbase", "https://www.coinbase.com"),
+    "dazn": ("DAZN", "https://www.dazn.com"),
+    "espn": ("ESPN+", "https://www.espn.com"),
+    "fubo": ("FuboTV", "https://www.fubo.tv"),
+    "sling": ("Sling TV", "https://www.sling.com"),
+    "starz": ("STARZ", "https://www.starz.com"),
+    "showtime": ("Showtime", "https://www.sho.com"),
+    "tidal": ("TIDAL", "https://tidal.com"),
+    "deezer": ("Deezer", "https://www.deezer.com"),
+    "soundcloud": ("SoundCloud", "https://soundcloud.com"),
+    "audible": ("Audible", "https://www.audible.com"),
+    "scribd": ("Scribd", "https://www.scribd.com"),
+}
+
 _EMAIL_PASS_RE = re.compile(
     r"^\s*([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})\s*[:|;]\s*([^\s|]+)(?:\s*[|]\s*(.+))?$"
 )
@@ -486,6 +557,48 @@ def _identify_provider(domain="", key=""):
     return None
 
 
+def _infer_service_from_domain(domain):
+    clean = (domain or "").strip().lstrip(".").lower()
+    if not clean:
+        return None, None
+    for provider in STREAMING_PROVIDERS:
+        if any(dom in clean for dom in provider["domains"]):
+            return provider["service"], provider["url"]
+    parts = [p for p in clean.split(".") if p and p not in ("www", "app", "my", "account", "accounts", "login", "auth", "play", "open", "web", "tv")]
+    core = parts[-2] if len(parts) >= 2 else (parts[0] if parts else "")
+    if core in _SERVICE_BRAND_ALIASES:
+        return _SERVICE_BRAND_ALIASES[core]
+    if core:
+        return core.capitalize(), f"https://{clean}"
+    return None, None
+
+
+def _detect_any_service(text, source_name=""):
+    vpn_svc, vpn_url = _detect_vpn_provider(text, source_name=source_name)
+    if vpn_svc and vpn_svc != "VPN":
+        return vpn_svc, vpn_url
+
+    haystack = f"{source_name}\n{text[:2000]}".lower()
+    for provider in STREAMING_PROVIDERS:
+        if provider["service"].lower() in haystack:
+            return provider["service"], provider["url"]
+
+    for key, (brand, url) in _SERVICE_BRAND_ALIASES.items():
+        if re.search(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])", haystack):
+            return brand, url
+
+    if vpn_svc:
+        return vpn_svc, vpn_url
+
+    if source_name:
+        base = os.path.splitext(os.path.basename(source_name))[0]
+        cleaned = re.sub(r"[_\-]+", " ", base).strip()
+        if cleaned and cleaned.lower() not in ("cookies", "accounts", "hits", "input", "combo", "output"):
+            return cleaned.title()[:32], "https://www.google.com"
+
+    return "Account", "https://www.google.com"
+
+
 def _parse_any_netscape_line(line):
     stripped = line.strip()
     parts = stripped.split("\t")
@@ -496,6 +609,11 @@ def _parse_any_netscape_line(line):
     match = re.search(rf"^([^\s]+?)(?:TRUE|FALSE)\S*?(?:TRUE|FALSE)\d+({key_pattern})(\S+)", stripped)
     if match:
         return match.group(1), match.group(2), _decode_cookie_value(match.group(3))
+
+    # Generic fallback for any domain's tab-stripped Netscape cookie line.
+    generic = re.search(r"^([^\s]+?)(?:TRUE|FALSE)/\S*(?:TRUE|FALSE)\d+([A-Za-z0-9_.\-]+?)(\S{12,})$", stripped)
+    if generic:
+        return generic.group(1), generic.group(2), _decode_cookie_value(generic.group(3))
 
     return None
 
@@ -513,7 +631,7 @@ def _detect_vpn_provider(text, source_name=""):
 def identify_vpn_entries(text, limit=MAX_COOKIES, source_name=""):
     entries = []
     seen = set()
-    default_svc, default_url = _detect_vpn_provider(text, source_name=source_name)
+    default_svc, default_url = _detect_any_service(text, source_name=source_name)
 
     def add_vpn(svc, url, cred_key, cred_map, info=None):
         if not cred_key or cred_key in seen:
@@ -521,7 +639,7 @@ def identify_vpn_entries(text, limit=MAX_COOKIES, source_name=""):
         seen.add(cred_key)
         entries.append(
             {
-                "service": svc or default_svc or "VPN",
+                "service": svc or default_svc or "Account",
                 "kind": "account",
                 "cookie": cred_key,
                 "cookies": cred_map,
@@ -552,8 +670,8 @@ def identify_vpn_entries(text, limit=MAX_COOKIES, source_name=""):
                 current_info = {}
             continue
 
-        line_svc, line_url = _detect_vpn_provider(line)
-        if line_svc:
+        line_svc, line_url = _detect_any_service(line)
+        if line_svc and line_svc != "Account":
             current_svc = line_svc
             current_url = line_url
 
@@ -645,23 +763,33 @@ def identify_streaming_entries(text, limit=MAX_COOKIES, source_name=""):
 
     grouped = {}  # service_name -> {"cookies": {}, "info": {}, "url": str, "primary": str}
 
-    def add_service_cookie(provider, name, value, info=None):
-        if not provider or provider["service"] == "Netflix":
+    def add_service_cookie(svc, url, primary_key, name, value, info=None):
+        if not svc or svc == "Netflix":
             return
         if not isinstance(value, str):
             return
         val = _decode_cookie_value(value).strip()
-        if len(val) < 8 or val == "...":
+        if len(val) < 8 or val == "..." or name in _IGNORED_COOKIE_NAMES:
             return
-        svc = provider["service"]
         bucket = grouped.setdefault(
             svc,
-            {"cookies": {}, "info": {}, "url": provider["url"], "primary_key": provider["primary"]},
+            {"cookies": {}, "info": {}, "url": url or "https://www.google.com", "primary_key": primary_key or name},
         )
         bucket["cookies"][name] = val
         if info:
             for ik, iv in info.items():
                 bucket["info"].setdefault(ik, iv)
+
+    def _match_cookie(domain, name, value, info=None):
+        prov = _identify_provider(domain=domain, key=name)
+        if prov:
+            if name in prov["keys"]:
+                add_service_cookie(prov["service"], prov["url"], prov["primary"], name, value, info)
+            return
+        if domain and (_AUTH_COOKIE_HINT_RE.search(name) or len(str(value)) >= 16):
+            svc, svc_url = _infer_service_from_domain(domain)
+            if svc:
+                add_service_cookie(svc, svc_url, name, name, value, info)
 
     try:
         data = json.loads(text)
@@ -676,9 +804,7 @@ def identify_streaming_entries(text, limit=MAX_COOKIES, source_name=""):
             value = item.get("value")
             domain = item.get("domain", "")
             if name and isinstance(value, str):
-                prov = _identify_provider(domain=domain, key=name)
-                if prov and name in prov["keys"]:
-                    add_service_cookie(prov, name, value)
+                _match_cookie(domain, name, value)
     elif isinstance(data, dict) and isinstance(data.get("cookies"), list):
         for item in data["cookies"]:
             if not isinstance(item, dict):
@@ -687,9 +813,7 @@ def identify_streaming_entries(text, limit=MAX_COOKIES, source_name=""):
             value = item.get("value")
             domain = item.get("domain", "")
             if name and isinstance(value, str):
-                prov = _identify_provider(domain=domain, key=name)
-                if prov and name in prov["keys"]:
-                    add_service_cookie(prov, name, value)
+                _match_cookie(domain, name, value)
 
     current_info = {}
     for raw_line in text.splitlines():
@@ -705,9 +829,7 @@ def identify_streaming_entries(text, limit=MAX_COOKIES, source_name=""):
         ns = _parse_any_netscape_line(line)
         if ns:
             dom, cname, cval = ns
-            prov = _identify_provider(domain=dom, key=cname)
-            if prov and cname in prov["keys"]:
-                add_service_cookie(prov, cname, cval, current_info)
+            _match_cookie(dom, cname, cval, current_info)
             continue
 
         for key in _ALL_STREAMING_KEYS:
@@ -716,7 +838,7 @@ def identify_streaming_entries(text, limit=MAX_COOKIES, source_name=""):
             for match in re.finditer(rf"(?<!\w){re.escape(key)}=([^;,\s]+)", line):
                 prov = _identify_provider(key=key)
                 if prov:
-                    add_service_cookie(prov, key, match.group(1), current_info)
+                    add_service_cookie(prov["service"], prov["url"], prov["primary"], key, match.group(1), current_info)
 
     for svc, bucket in grouped.items():
         if len(entries) >= limit:
@@ -786,8 +908,9 @@ def identify_streaming_entries_from_zip(zip_source, limit=MAX_COOKIES, _depth=0)
 
             text = raw_bytes.decode("utf-8", errors="ignore")
             has_cookie_key = any(k in text for k in _ALL_STREAMING_KEYS)
+            has_netscape_or_json = ("\t" in text or '"domain"' in text or "TRUE/" in text or "FALSE/" in text)
             has_cred = ("@" in text and (":" in text or "password" in text.lower() or "pass" in text.lower()))
-            if not has_cookie_key and not has_cred:
+            if not has_cookie_key and not has_netscape_or_json and not has_cred:
                 continue
 
             for entry in identify_streaming_entries(text, limit=limit - len(found), source_name=info.filename):
