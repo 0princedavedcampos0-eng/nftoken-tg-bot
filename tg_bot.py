@@ -246,6 +246,27 @@ class CookiePool:
             total = len(self._cookies)
         return removed, total
 
+    def reclassify_service(self, source_service, target_service):
+        src_lower = source_service.strip().lower()
+        tgt_clean = target_service.strip()
+        moved = 0
+        with self._lock:
+            keys_to_move = [
+                k for k, v in self._cookies.items()
+                if (v.get("service") or "Netflix").lower() == src_lower
+            ]
+            for old_key in keys_to_move:
+                entry = self._cookies.pop(old_key)
+                cid = entry.get("cookie") or old_key
+                entry["service"] = tgt_clean
+                new_key = self._storage_key(tgt_clean, cid)
+                self._cookies[new_key] = entry
+                moved += 1
+            if moved:
+                self._save_locked()
+            total = len(self._cookies)
+        return moved, total
+
     def pop_valid_cookie(self):
         with requests.Session() as session:
             checked = 0
@@ -951,14 +972,18 @@ def _gemini_generate_json(parts):
     raise RuntimeError("No Gemini model responded.")
 
 
-def ask_gemini_intent(user_text, pool_count):
+def ask_gemini_intent(user_text, pool_count, service_counts=None):
+    groups_str = ", ".join(f"{k}: {v}" for k, v in (service_counts or {}).items()) or "empty"
     prompt = (
-        "You are an intent parser for a Netflix NFTOKEN Telegram bot.\n"
-        f"Current pool size: {pool_count}.\n"
+        "You are an intent parser for a multi-service account and cookie pool Telegram bot "
+        "(supports Netflix, ExpressVPN, NordVPN, Spotify, and any other stored service group).\n"
+        f"Current pool size: {pool_count}. Groups: {groups_str}.\n"
         "Return ONLY JSON with keys:\n"
-        '- "action": one of "generate", "pool_stats", "recheck", "refill_on", "refill_off", "tv", "reply"\n'
+        '- "action": one of "generate", "pool_stats", "reclassify", "clear", "recheck", "refill_on", "refill_off", "tv", "reply"\n'
         '- "count": integer 1..50 (default 1)\n'
-        '- "filters": object of optional account filters like {"Country":"DE","Plan":"Premium","Quality":"UHD"}\n'
+        '- "filters": object of optional filters like {"Service":"ExpressVPN","Country":"DE","Plan":"Premium","Quality":"UHD"}\n'
+        '- "source_service": string (for "reclassify", the existing group name to move from)\n'
+        '- "target_service": string (for "reclassify" or "clear", the target group name)\n'
         '- "tv_code": string of 6-8 digits if action is "tv"\n'
         '- "reply": short 1-sentence answer if action is "reply"\n'
         f"User message: {user_text}"
@@ -1254,7 +1279,7 @@ def handle_message(bot, pool, message):
 
             status_msg = bot.send_message(chat_id, "Thinking...")
             try:
-                intent = ask_gemini_intent(text, pool.count())
+                intent = ask_gemini_intent(text, pool.count(), pool.service_counts())
             except Exception as exc:
                 bot.edit_message(chat_id, status_msg["message_id"], f"AI error: {exc} (Auto-deletes in 10s)")
                 bot.schedule_delete(chat_id, status_msg["message_id"], STATUS_TTL_SECONDS)
@@ -1265,9 +1290,34 @@ def handle_message(bot, pool, message):
             count = max(1, min(50, int(intent.get("count") or 1)))
 
             if action == "generate":
-                bot.edit_message(chat_id, status_msg["message_id"], f"Checking pool for {count} matching cookie(s)...")
+                bot.edit_message(chat_id, status_msg["message_id"], f"Checking pool for {count} matching entry/entries...")
                 results, wasted, remaining = pool.pop_valid(count, filters=filters)
                 _send_generated_results(bot, chat_id, status_msg["message_id"], results, wasted, remaining)
+            elif action == "reclassify":
+                src = (intent.get("source_service") or "").strip()
+                tgt = (intent.get("target_service") or "").strip()
+                if not src or not tgt:
+                    bot.edit_message(chat_id, status_msg["message_id"], "Need source and target group names. (Auto-deletes in 10s)")
+                else:
+                    moved, total = pool.reclassify_service(src, tgt)
+                    bot.edit_message(
+                        chat_id,
+                        status_msg["message_id"],
+                        f"Moved {moved} from {src} to {tgt}. Pool: {total}. (Auto-deletes in 10s)",
+                    )
+                bot.schedule_delete(chat_id, status_msg["message_id"], STATUS_TTL_SECONDS)
+            elif action == "clear":
+                tgt = (intent.get("target_service") or "").strip()
+                if not tgt:
+                    bot.edit_message(chat_id, status_msg["message_id"], "Need group name to clear. (Auto-deletes in 10s)")
+                else:
+                    removed, total = pool.clear_service(tgt)
+                    bot.edit_message(
+                        chat_id,
+                        status_msg["message_id"],
+                        f"Cleared {removed} {tgt} entry/entries. Pool: {total}. (Auto-deletes in 10s)",
+                    )
+                bot.schedule_delete(chat_id, status_msg["message_id"], STATUS_TTL_SECONDS)
             elif action == "pool_stats":
                 matched = pool.count_matching(filters)
                 bot.edit_message(
