@@ -33,6 +33,11 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash-lite").strip()
 GEMINI_FALLBACK_MODELS = ("gemini-3.1-flash-lite", "gemini-flash-latest", "gemini-3-flash-preview")
 # Add Telegram numeric user IDs here (e.g. {123456789}) to restrict access, or leave empty to allow all.
 ALLOWED_USER_IDS = set()
+ADMIN_USER_IDS = {8560543587}
+
+
+def _is_admin(user_id):
+    return user_id in ADMIN_USER_IDS
 INLINE_LIMIT = 5
 POLL_TIMEOUT = 5
 STATUS_TTL_SECONDS = 10
@@ -1002,7 +1007,7 @@ def _record_result_msg(chat_id, msg):
         LAST_RESULT_MSGS.setdefault(chat_id, []).append(msg["message_id"])
 
 
-def _menu_keyboard(chat_id, pool=None):
+def _menu_keyboard(chat_id, pool=None, is_admin=True):
     refill_label = "Refill Mode: ON" if chat_id in REFILL_CHATS else "Refill Mode: OFF"
     rows = []
     if pool is not None:
@@ -1021,10 +1026,10 @@ def _menu_keyboard(chat_id, pool=None):
         {"text": "Pool Status", "callback_data": "pool"},
         {"text": "Generated", "callback_data": "generated"},
     ])
-    rows.append([
-        {"text": refill_label, "callback_data": "refill:toggle"},
-        {"text": "Recheck Now", "callback_data": "recheck"},
-    ])
+    last_row = [{"text": refill_label, "callback_data": "refill:toggle"}]
+    if is_admin:
+        last_row.append({"text": "Recheck Now", "callback_data": "recheck"})
+    rows.append(last_row)
     return {"inline_keyboard": rows}
 
 
@@ -1331,6 +1336,9 @@ def handle_callback(bot, pool, callback):
             ttl=STATUS_TTL_SECONDS,
         )
     elif data == "recheck":
+        if not _is_admin(user_id):
+            bot.answer_callback(cb_id, "Admin only.")
+            return
         bot.answer_callback(cb_id, "Starting recheck...")
         status_msg = bot.send_message(chat_id, f"Rechecking {pool.count()} cookie(s)...")
         threading.Thread(
@@ -1354,6 +1362,8 @@ def handle_message(bot, pool, message):
     doc = message.get("document")
     cmd = text.split()[0].lower() if text.startswith("/") else ""
 
+    is_admin = _is_admin(user_id)
+
     if cmd in ("/start", "/help", "/menu"):
         bot.delete_message(chat_id, msg_id)
         prev_menu = LAST_MENU_MSG.pop(chat_id, None)
@@ -1364,12 +1374,15 @@ def handle_message(bot, pool, message):
             ("/generate [svc] [n]", "Get NFTOKEN or account"),
             ("/generated", "View generated & wasted accounts"),
             ("/tv <code>", "Link 6-digit Netflix TV code"),
-            ("/ai <query>", "Natural-language filter & commands"),
-            ("/refill [on|off]", "Store text, .txt, .json, .zip, photo"),
+            ("/refill [on|off]", "Store text, .txt, .json, .zip"),
             ("/pool", "Show stored counts by service"),
-            ("/clear <service|all>", "Remove a service group or all"),
-            ("/recheck", "Validate Netflix cookies now"),
         ]
+        if is_admin:
+            rows.extend([
+                ("/ai <query>", "Natural-language filter & commands"),
+                ("/clear <service|all>", "Remove a service group or all"),
+                ("/recheck", "Validate Netflix cookies now"),
+            ])
         menu_msg = _send_rich_table(
             bot,
             chat_id,
@@ -1377,7 +1390,7 @@ def handle_message(bot, pool, message):
             "ᴀᴠᴀɪʟᴀʙʟᴇ ᴄᴏᴍᴍᴀɴᴅs",
             rows,
             "Inputs delete immediately, status in 10s, results in 10m.",
-            reply_markup=_menu_keyboard(chat_id, pool),
+            reply_markup=_menu_keyboard(chat_id, pool, is_admin=is_admin),
             ttl=RESULT_TTL_SECONDS,
         )
         if isinstance(menu_msg, dict) and menu_msg.get("message_id"):
@@ -1482,6 +1495,10 @@ def handle_message(bot, pool, message):
 
     if cmd in ("/clear", "/clear_all", "/clearall"):
         bot.delete_message(chat_id, msg_id)
+        if not is_admin:
+            err_msg = bot.send_message(chat_id, "Admin only. Allowed: /generate, /generated, /tv, /refill, /pool. (Auto-deletes in 10s)")
+            bot.schedule_delete(chat_id, err_msg["message_id"], STATUS_TTL_SECONDS)
+            return
         if cmd in ("/clear_all", "/clearall"):
             target_svc = "all"
         else:
@@ -1501,6 +1518,10 @@ def handle_message(bot, pool, message):
 
     if cmd == "/recheck":
         bot.delete_message(chat_id, msg_id)
+        if not is_admin:
+            err_msg = bot.send_message(chat_id, "Admin only. Allowed: /generate, /generated, /tv, /refill, /pool. (Auto-deletes in 10s)")
+            bot.schedule_delete(chat_id, err_msg["message_id"], STATUS_TTL_SECONDS)
+            return
         status_msg = bot.send_message(chat_id, f"Rechecking {pool.count()} cookie(s)...")
         threading.Thread(
             target=_run_recheck_async,
@@ -1511,6 +1532,10 @@ def handle_message(bot, pool, message):
 
     if cmd == "/ai":
         bot.delete_message(chat_id, msg_id)
+        if not is_admin:
+            err_msg = bot.send_message(chat_id, "Admin only. Allowed: /generate, /generated, /tv, /refill, /pool. (Auto-deletes in 10s)")
+            bot.schedule_delete(chat_id, err_msg["message_id"], STATUS_TTL_SECONDS)
+            return
         query = text.split(None, 1)[1].strip() if len(text.split()) > 1 else ""
         if not query:
             err_msg = bot.send_message(
@@ -1523,9 +1548,13 @@ def handle_message(bot, pool, message):
         cmd = ""
 
     if text and not cmd and not doc and not message.get("photo"):
-        # Check if text contains any cookie first; if not, route natural language to Gemini AI.
+        # Check if text contains any cookie first; if not, route natural language to Gemini AI (admin only).
         if not extract_cookie_entries(text, limit=1):
             bot.delete_message(chat_id, msg_id)
+            if not is_admin:
+                err_msg = bot.send_message(chat_id, "Allowed commands: /generate, /generated, /tv, /refill, /pool. (Auto-deletes in 10s)")
+                bot.schedule_delete(chat_id, err_msg["message_id"], STATUS_TTL_SECONDS)
+                return
             if not GEMINI_API_KEY:
                 err_msg = bot.send_message(
                     chat_id,
@@ -1779,24 +1808,30 @@ def main():
             time.sleep(5)
 
     try:
-        bot.call(
-            "setMyCommands",
-            data={
-                "commands": json.dumps([
-                    {"command": "start", "description": "Open control menu & group buttons"},
-                    {"command": "generate", "description": "Get NFTOKEN or account from pool"},
-                    {"command": "generated", "description": "View generated & wasted accounts"},
-                    {"command": "tv", "description": "Link 6-digit Netflix TV code"},
-                    {"command": "ai", "description": "Natural-language filter & commands"},
-                    {"command": "refill", "description": "Toggle refill mode to store accounts"},
-                    {"command": "pool", "description": "Show stored count by service"},
-                    {"command": "clear", "description": "Clear a service group or all"},
-                    {"command": "recheck", "description": "Validate all stored Netflix cookies"},
-                    {"command": "menu", "description": "Show control buttons & help"},
-                    {"command": "help", "description": "Show all commands"},
-                ])
-            },
-        )
+        user_cmds = [
+            {"command": "start", "description": "Open control menu & group buttons"},
+            {"command": "generate", "description": "Get NFTOKEN or account from pool"},
+            {"command": "generated", "description": "View generated & wasted accounts"},
+            {"command": "tv", "description": "Link 6-digit Netflix TV code"},
+            {"command": "refill", "description": "Toggle refill mode to store accounts"},
+            {"command": "pool", "description": "Show stored count by service"},
+        ]
+        admin_cmds = user_cmds + [
+            {"command": "ai", "description": "Natural-language filter & commands"},
+            {"command": "clear", "description": "Clear a service group or all"},
+            {"command": "recheck", "description": "Validate all stored Netflix cookies"},
+            {"command": "menu", "description": "Show control buttons & help"},
+            {"command": "help", "description": "Show all commands"},
+        ]
+        bot.call("setMyCommands", data={"commands": json.dumps(user_cmds)})
+        for admin_id in ADMIN_USER_IDS:
+            bot.call(
+                "setMyCommands",
+                data={
+                    "commands": json.dumps(admin_cmds),
+                    "scope": json.dumps({"type": "chat", "chat_id": admin_id}),
+                },
+            )
     except Exception:
         pass
 
