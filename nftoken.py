@@ -250,7 +250,52 @@ _SERVICE_BRAND_ALIASES = {
     "soundcloud": ("SoundCloud", "https://soundcloud.com"),
     "audible": ("Audible", "https://www.audible.com"),
     "scribd": ("Scribd", "https://www.scribd.com"),
+    "purevpn": ("PureVPN", "https://my.purevpn.com"),
+    "torguard": ("TorGuard", "https://torguard.net/clientarea.php"),
+    "ivpn": ("IVPN", "https://www.ivpn.net/account"),
+    "mubi": ("MUBI", "https://mubi.com"),
+    "viki": ("Viki", "https://www.viki.com"),
+    "viu": ("Viu", "https://www.viu.com"),
+    "iptv": ("IPTV", "https://www.google.com"),
+    "quizlet": ("Quizlet", "https://quizlet.com"),
+    "bybit": ("Bybit", "https://www.bybit.com"),
+    "okx": ("OKX", "https://www.okx.com"),
+    "kraken": ("Kraken", "https://www.kraken.com"),
+    "kucoin": ("KuCoin", "https://www.kucoin.com"),
+    "patreon": ("Patreon", "https://www.patreon.com"),
+    "onlyfans": ("OnlyFans", "https://onlyfans.com"),
+    "psn": ("PlayStation", "https://www.playstation.com"),
+    "uplay": ("Ubisoft", "https://account.ubisoft.com"),
+    "gamepass": ("Xbox", "https://www.xbox.com"),
+    "nitro": ("Discord", "https://discord.com"),
+    "copilot": ("GitHub", "https://github.com"),
+    "creative cloud": ("Adobe", "https://account.adobe.com"),
+    "amazon prime": ("Prime Video", "https://www.primevideo.com"),
+    "prime video": ("Prime Video", "https://www.primevideo.com"),
+    "disney plus": ("Disney+", "https://www.disneyplus.com"),
+    "hbo max": ("Max", "https://play.max.com"),
+    "apple tv": ("Apple TV+", "https://tv.apple.com"),
 }
+
+# Build a single pre-compiled keyword -> (service, url) matcher for O(1) fast lookup.
+_FAST_KEYWORD_MAP = {}
+for _p in STREAMING_PROVIDERS:
+    _FAST_KEYWORD_MAP[_p["service"].lower()] = (_p["service"], _p["url"])
+    for _d in _p["domains"]:
+        _FAST_KEYWORD_MAP[_d.lower()] = (_p["service"], _p["url"])
+for _name, _kws, _url in VPN_PROVIDERS:
+    _FAST_KEYWORD_MAP[_name.lower()] = (_name, _url)
+    for _kw in _kws:
+        _FAST_KEYWORD_MAP[_kw.lower()] = (_name, _url)
+for _k, _v in _SERVICE_BRAND_ALIASES.items():
+    _FAST_KEYWORD_MAP[_k.lower()] = _v
+
+_FAST_KEYWORD_RE = re.compile(
+    r"(?<![a-z0-9])("
+    + "|".join(re.escape(k) for k in sorted(_FAST_KEYWORD_MAP.keys(), key=len, reverse=True))
+    + r")(?![a-z0-9])",
+    re.IGNORECASE,
+)
 
 _EMAIL_PASS_RE = re.compile(
     r"^\s*([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})\s*[:|;]\s*([^\s|]+)(?:\s*[|]\s*(.+))?$"
@@ -600,34 +645,29 @@ def _infer_service_from_domain(domain):
 
 def _detect_any_service(text, source_name=""):
     if source_name:
-        vpn_from_name, vpn_url = _detect_vpn_provider("", source_name=source_name)
-        if vpn_from_name and vpn_from_name != "VPN":
-            return vpn_from_name, vpn_url
+        m_name = _FAST_KEYWORD_RE.search(source_name)
+        if m_name:
+            return _FAST_KEYWORD_MAP[m_name.group(1).lower()]
 
     # Strip email addresses and payment/card/billing metadata lines so they never hijack service detection.
     cleaned_lines = []
     for raw_line in text[:2500].splitlines():
         pair = _parse_account_info_line(raw_line)
-        if pair and pair[0].lower() not in ("service", "platform", "app", "site"):
+        if pair:
+            if pair[0].lower() in ("service", "platform", "app", "site", "category", "type"):
+                m_explicit = _FAST_KEYWORD_RE.search(pair[1])
+                if m_explicit:
+                    return _FAST_KEYWORD_MAP[m_explicit.group(1).lower()]
             continue
         cleaned_lines.append(re.sub(r"\S+@\S+", "", raw_line))
     cleaned_text = "\n".join(cleaned_lines)
 
-    vpn_svc, vpn_url = _detect_vpn_provider(cleaned_text, source_name=source_name)
-    if vpn_svc and vpn_svc != "VPN":
-        return vpn_svc, vpn_url
+    m_body = _FAST_KEYWORD_RE.search(cleaned_text)
+    if m_body:
+        return _FAST_KEYWORD_MAP[m_body.group(1).lower()]
 
-    haystack = f"{source_name}\n{cleaned_text}".lower()
-    for provider in STREAMING_PROVIDERS:
-        if provider["service"].lower() in haystack:
-            return provider["service"], provider["url"]
-
-    for key, (brand, url) in _SERVICE_BRAND_ALIASES.items():
-        if re.search(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])", haystack):
-            return brand, url
-
-    if vpn_svc:
-        return vpn_svc, vpn_url
+    if "vpn" in f"{source_name}\n{cleaned_text}".lower():
+        return "VPN", "https://www.google.com"
 
     if source_name:
         base = os.path.splitext(os.path.basename(source_name))[0]
