@@ -440,7 +440,7 @@ class TelegramBot:
         self.poll_session = requests.Session()
         self._lock = threading.Lock()
 
-    def call(self, method, data=None, files=None, timeout=35, retries=3, use_poll_session=False):
+    def call(self, method, data=None, json_payload=None, files=None, timeout=35, retries=3, use_poll_session=False):
         last_exc = None
         for attempt in range(retries):
             try:
@@ -448,6 +448,7 @@ class TelegramBot:
                     resp = self.poll_session.post(
                         f"{self.base_url}/{method}",
                         data=data,
+                        json=json_payload,
                         files=files,
                         timeout=timeout,
                     )
@@ -456,6 +457,7 @@ class TelegramBot:
                         resp = self.tg.post(
                             f"{self.base_url}/{method}",
                             data=data,
+                            json=json_payload,
                             files=files,
                             timeout=timeout,
                         )
@@ -487,6 +489,19 @@ class TelegramBot:
         if parse_mode:
             data["parse_mode"] = parse_mode
         return self.call("sendMessage", data=data)
+
+    def send_rich_message(self, chat_id, rich_html, reply_markup=None):
+        payload = {
+            "chat_id": chat_id,
+            "rich_message": {
+                "html": rich_html,
+                "is_rtl": False,
+                "skip_entity_detection": False,
+            },
+        }
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        return self.call("sendRichMessage", json_payload=payload)
 
     def answer_callback(self, callback_id, text=None):
         data = {"callback_query_id": callback_id}
@@ -765,22 +780,35 @@ def format_account_card_caption():
     )
 
 
-def _build_html_table(title, subtitle, rows, footer, copy_block=None):
-    tr_rows = [
-        "<tr><th>ɪɴғᴏ</th><th>ᴅᴇᴛᴀɪʟs</th></tr>",
-        f"<tr><td colspan=\"2\">{html.escape(subtitle)}</td></tr>",
-    ]
-    for k, v in rows:
-        tr_rows.append(f"<tr><td>{html.escape(str(k))}</td><td>{html.escape(str(v))}</td></tr>")
+def _e(v):
+    return html.escape(str(v)).replace("\n", "<br/>")
 
-    parts = [f"<b>{html.escape(title)}</b>", "", f"<table>{''.join(tr_rows)}</table>"]
-    if copy_block:
-        parts.append("")
-        parts.append(f"<pre>{html.escape(copy_block[:3000])}</pre>")
-    if footer:
-        parts.append("")
-        parts.append(f"<blockquote>{html.escape(footer)}</blockquote>")
-    return "\n".join(parts)
+
+def _build_html_table(title, subtitle, rows, footer, copy_block=None):
+    body_rows = "".join(
+        f'<tr><td align="left">{_e(k)}</td><td align="left">{_e(v)}</td></tr>'
+        for k, v in rows
+    )
+    copy_row = (
+        f'<tr><td align="left">Copy</td><td align="left"><code>{_e(copy_block[:2500])}</code></td></tr>'
+        if copy_block
+        else ""
+    )
+    footer_html = (
+        f"<blockquote><code>{_e(footer)}</code></blockquote>"
+        if footer
+        else ""
+    )
+    return (
+        f"<p>🎉 <b>{_e(title.lstrip('🎉🤖📦 ').strip())}</b></p>"
+        "<table bordered striped>"
+        '<tr><th align="center">INFO</th><th align="center">DETAILS</th></tr>'
+        f'<tr><td colspan="2" align="left"><code>{_e(subtitle)}</code></td></tr>'
+        + body_rows
+        + copy_row
+        + "</table>"
+        + footer_html
+    )
 
 
 def _build_pipe_table(title, subtitle, rows, footer, copy_block=None):
@@ -802,21 +830,17 @@ def _build_pipe_table(title, subtitle, rows, footer, copy_block=None):
 
 
 def _send_rich_table(bot, chat_id, title, subtitle, rows, footer, reply_markup=None, ttl=STATUS_TTL_SECONDS, copy_block=None):
+    rich_html = _build_html_table(title, subtitle, rows, footer, copy_block=copy_block)
     try:
-        msg = bot.send_message(
-            chat_id,
-            _build_html_table(title, subtitle, rows, footer, copy_block=copy_block),
-            reply_markup=reply_markup,
-            parse_mode="HTML",
-        )
-    except requests.HTTPError:
+        msg = bot.send_rich_message(chat_id, rich_html, reply_markup=reply_markup)
+    except Exception:
         msg = bot.send_message(
             chat_id,
             _build_pipe_table(title, subtitle, rows, footer, copy_block=copy_block),
             reply_markup=reply_markup,
             parse_mode="HTML",
         )
-    if ttl:
+    if ttl and isinstance(msg, dict) and msg.get("message_id"):
         bot.schedule_delete(chat_id, msg["message_id"], ttl)
     return msg
 
