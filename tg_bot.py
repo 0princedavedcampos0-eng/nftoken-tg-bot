@@ -152,8 +152,9 @@ class CookiePool:
             cookies_map = dict(item.get("cookies") or ({cid: cid} if cid else {}))
             info = dict(item.get("info") or {})
             url = item.get("url") or "https://www.netflix.com"
-            return svc, cid, cookies_map, info, url
-        return "Netflix", str(item), {"NetflixId": str(item)}, {}, "https://www.netflix.com"
+            source = item.get("source") or "Direct Paste"
+            return svc, cid, cookies_map, info, url, source
+        return "Netflix", str(item), {"NetflixId": str(item)}, {}, "https://www.netflix.com", "Direct Paste"
 
     @staticmethod
     def _storage_key(svc, cid):
@@ -167,13 +168,21 @@ class CookiePool:
                 counts[svc] = counts.get(svc, 0) + 1
         return counts
 
+    def file_counts(self):
+        counts = {}
+        with self._lock:
+            for data in self._cookies.values():
+                src = data.get("source") or "Unknown Source"
+                counts[src] = counts.get(src, 0) + 1
+        return sorted(counts.items(), key=lambda x: (-x[1], x[0]))
+
     def add_many(self, cookies):
         now = int(time.time())
         added = 0
         skipped = 0
         with self._lock:
             for item in cookies:
-                svc, cid, cookies_map, info, url = self._normalize_entry(item)
+                svc, cid, cookies_map, info, url, source = self._normalize_entry(item)
                 skey = self._storage_key(svc, cid)
                 is_used = (not CYCLE_USED_COOKIES) and (self._hash_cookie(skey) in self._used)
                 if not cid or skey in self._cookies or is_used:
@@ -184,6 +193,7 @@ class CookiePool:
                         "cookie": cid,
                         "cookies": cookies_map,
                         "url": url,
+                        "source": source,
                         "added_at": now,
                         "last_checked": 0,
                         "info": info,
@@ -202,21 +212,21 @@ class CookiePool:
         with self._lock:
             seen_batch = set()
             for item in cookies:
-                svc, cid, cookies_map, info, url = self._normalize_entry(item)
+                svc, cid, cookies_map, info, url, source = self._normalize_entry(item)
                 skey = self._storage_key(svc, cid)
                 is_used = (not CYCLE_USED_COOKIES) and (self._hash_cookie(skey) in self._used)
                 if not cid or skey in seen_batch or skey in self._cookies or is_used:
                     skipped += 1
                     continue
                 seen_batch.add(skey)
-                candidates.append((skey, svc, cid, cookies_map, info, url))
+                candidates.append((skey, svc, cid, cookies_map, info, url, source))
 
         added = 0
         wasted = 0
         net_err = 0
 
         nf_candidates = []
-        for skey, svc, cid, cookies_map, info, url in candidates:
+        for skey, svc, cid, cookies_map, info, url, source in candidates:
             if svc != "Netflix":
                 with self._lock:
                     is_used = (not CYCLE_USED_COOKIES) and (self._hash_cookie(skey) in self._used)
@@ -226,6 +236,7 @@ class CookiePool:
                             "cookie": cid,
                             "cookies": cookies_map,
                             "url": url,
+                            "source": source,
                             "added_at": now,
                             "last_checked": now,
                             "info": info,
@@ -236,23 +247,23 @@ class CookiePool:
             if _is_billing_expired(info):
                 wasted += 1
                 continue
-            nf_candidates.append((skey, cid, cookies_map, info, url))
+            nf_candidates.append((skey, cid, cookies_map, info, url, source))
 
         if nf_candidates:
             def _check_one(item):
-                skey, cid, cookies_map, info, url = item
+                skey, cid, cookies_map, info, url, source = item
                 try:
                     fetch_nftoken(cid)
-                    return ("ok", skey, cid, cookies_map, info, url)
+                    return ("ok", skey, cid, cookies_map, info, url, source)
                 except ValueError:
-                    return ("wasted", skey, cid, cookies_map, info, url)
+                    return ("wasted", skey, cid, cookies_map, info, url, source)
                 except requests.RequestException:
-                    return ("err", skey, cid, cookies_map, info, url)
+                    return ("err", skey, cid, cookies_map, info, url, source)
 
             with ThreadPoolExecutor(max_workers=15) as executor:
                 futures = [executor.submit(_check_one, item) for item in nf_candidates]
                 for fut in as_completed(futures):
-                    status, skey, cid, cookies_map, info, url = fut.result()
+                    status, skey, cid, cookies_map, info, url, source = fut.result()
                     if status == "ok":
                         with self._lock:
                             is_used = (not CYCLE_USED_COOKIES) and (self._hash_cookie(skey) in self._used)
@@ -262,6 +273,7 @@ class CookiePool:
                                     "cookie": cid,
                                     "cookies": cookies_map,
                                     "url": url,
+                                    "source": source,
                                     "added_at": now,
                                     "last_checked": now,
                                     "info": info,
@@ -368,6 +380,7 @@ class CookiePool:
         svc = (entry_data.get("service") or "Netflix").lower()
         info_lower = {str(k).lower(): str(v).lower() for k, v in info.items()}
         info_lower["service"] = svc
+        info_lower["source"] = (entry_data.get("source") or "").lower()
         for fk, fv in filters.items():
             if not fv:
                 continue
@@ -416,6 +429,7 @@ class CookiePool:
                 cookies_map = entry_data.get("cookies") or {"NetflixId": cid}
                 info = entry_data.get("info") or {}
                 svc_url = entry_data.get("url") or "https://www.netflix.com"
+                src = entry_data.get("source") or "Direct Paste"
 
                 if svc != "Netflix":
                     with self._lock:
@@ -425,7 +439,7 @@ class CookiePool:
                             self._used.add(self._hash_cookie(skey))
                         self._record_generated_locked(svc, cid, info, url=svc_url)
                         self._save_locked()
-                    results.append((svc_url, None, info, svc, cookies_map))
+                    results.append((svc_url, None, info, svc, cookies_map, src))
                     continue
 
                 if _is_billing_expired(info):
@@ -442,7 +456,7 @@ class CookiePool:
                             self._used.add(self._hash_cookie(skey))
                         self._record_generated_locked("Netflix", cid, info, url=link)
                         self._save_locked()
-                    results.append((link, expires, info, "Netflix", cookies_map))
+                    results.append((link, expires, info, "Netflix", cookies_map, src))
                 except ValueError:
                     wasted += 1
                 except requests.RequestException:
@@ -1043,20 +1057,24 @@ def _menu_keyboard(chat_id, pool=None, is_admin=True):
         rows.append([{"text": "Generate", "callback_data": "generate:1"}])
     rows.append([
         {"text": "Pool Status", "callback_data": "pool"},
-        {"text": "Generated", "callback_data": "generated"},
+        {"text": "Files", "callback_data": "files"},
     ])
-    last_row = [{"text": refill_label, "callback_data": "refill:toggle"}]
+    rows.append([
+        {"text": "Generated", "callback_data": "generated"},
+        {"text": refill_label, "callback_data": "refill:toggle"},
+    ])
     if is_admin:
-        last_row.append({"text": "Recheck Now", "callback_data": "recheck"})
-    rows.append(last_row)
+        rows.append([{"text": "Recheck Now", "callback_data": "recheck"}])
     return {"inline_keyboard": rows}
 
 
-def _send_inline_account_card(bot, chat_id, url, expires, info, service="Netflix", cookies_map=None):
+def _send_inline_account_card(bot, chat_id, url, expires, info, service="Netflix", cookies_map=None, source=None):
     if service != "Netflix":
         cmap = cookies_map or {}
         is_cred = "Email" in cmap and "Password" in cmap
         rows = [("Service", service)]
+        if source:
+            rows.append(("File Source", source))
         if is_cred:
             rows.append(("Email", cmap["Email"]))
             rows.append(("Password", cmap["Password"]))
@@ -1096,6 +1114,8 @@ def _send_inline_account_card(bot, chat_id, url, expires, info, service="Netflix
         if str(k).lower() not in ("cookie", "cookies")
         and not re.search(r"(https?://|t\.me/|\.eth\b|brave\s+browser|discord\.gg/)", str(v), re.IGNORECASE)
     ]
+    if source:
+        clean_info.append(("File Source", source))
     rows = clean_info + [(f"Valid Till ({tz_label})", valid_text)]
     result_msg = _send_rich_table(
         bot,
@@ -1133,7 +1153,8 @@ def _send_generated_results(bot, chat_id, status_msg_id, results, wasted, remain
             url, expires, info = item[0], item[1], item[2]
             svc = item[3] if len(item) > 3 else "Netflix"
             cmap = item[4] if len(item) > 4 else None
-            _send_inline_account_card(bot, chat_id, url, expires, info, service=svc, cookies_map=cmap)
+            src = item[5] if len(item) > 5 else None
+            _send_inline_account_card(bot, chat_id, url, expires, info, service=svc, cookies_map=cmap, source=src)
     else:
         output_text = format_results_text(results)
         result_msg = bot.send_document(
@@ -1317,6 +1338,20 @@ def handle_callback(bot, pool, callback):
             "Send your 6-digit TV code (e.g. 123456) to link a valid pool cookie. (Auto-deletes in 10s)",
         )
         bot.schedule_delete(chat_id, msg_out["message_id"], STATUS_TTL_SECONDS)
+    elif data == "files":
+        bot.answer_callback(cb_id)
+        files = pool.file_counts()
+        if not files:
+            msg_out = bot.send_message(chat_id, "No stored files yet. (Auto-deletes in 10s)")
+            bot.schedule_delete(chat_id, msg_out["message_id"], STATUS_TTL_SECONDS)
+            return
+        lines = ["Stored Files (copy a filename and run /generate <filename>):", ""]
+        for fname, cnt in files[:40]:
+            lines.append(f"{fname} ({cnt})")
+        if len(files) > 40:
+            lines.append(f"... +{len(files) - 40} more")
+        msg_out = bot.send_message(chat_id, "\n".join(lines))
+        bot.schedule_delete(chat_id, msg_out["message_id"], RESULT_TTL_SECONDS)
     elif data == "generated":
         bot.answer_callback(cb_id)
         total_gen, recent = pool.get_generated(limit=20)
@@ -1513,17 +1548,40 @@ def handle_message(bot, pool, message):
         bot.delete_message(chat_id, msg_id)
         parts = text.split()[1:]
         count = 1
-        target_svc = None
+        target_filter = None
         for p in parts:
             if p.isdigit():
                 count = max(1, min(50, int(p)))
             else:
-                target_svc = p if target_svc is None else f"{target_svc} {p}"
-        filters = {"Service": target_svc} if target_svc else None
-        label = target_svc or "valid"
+                target_filter = p if target_filter is None else f"{target_filter} {p}"
+        if target_filter:
+            # Match either service group or file source name.
+            if pool.count_matching({"Source": target_filter}) > 0 and pool.count_matching({"Service": target_filter}) == 0:
+                filters = {"Source": target_filter}
+            else:
+                filters = {"Service": target_filter}
+        else:
+            filters = None
+        label = target_filter or "valid"
         status_msg = bot.send_message(chat_id, f"Checking pool for {count} {label} entry/entries...")
         results, wasted, remaining = pool.pop_valid(count, filters=filters)
         _send_generated_results(bot, chat_id, status_msg["message_id"], results, wasted, remaining)
+        return
+
+    if cmd == "/files":
+        bot.delete_message(chat_id, msg_id)
+        files = pool.file_counts()
+        if not files:
+            msg_out = bot.send_message(chat_id, "No stored files yet. (Auto-deletes in 10s)")
+            bot.schedule_delete(chat_id, msg_out["message_id"], STATUS_TTL_SECONDS)
+            return
+        lines = ["Stored Files (copy a filename and run /generate <filename>):", ""]
+        for fname, cnt in files[:40]:
+            lines.append(f"{fname} ({cnt})")
+        if len(files) > 40:
+            lines.append(f"... +{len(files) - 40} more")
+        msg_out = bot.send_message(chat_id, "\n".join(lines))
+        bot.schedule_delete(chat_id, msg_out["message_id"], RESULT_TTL_SECONDS)
         return
 
     if cmd in ("/generated", "/history"):
@@ -1797,17 +1855,17 @@ def handle_message(bot, pool, message):
             return
 
         bot.delete_message(chat_id, msg_id)
-        filename = (doc.get("file_name") or "").lower()
-        if filename.endswith(".zip") or raw_bytes.startswith(b"PK\x03\x04"):
+        filename = (doc.get("file_name") or "").strip() or "uploaded_file"
+        if filename.lower().endswith(".zip") or raw_bytes.startswith(b"PK\x03\x04"):
             try:
-                cookies = identify_streaming_entries_from_zip(raw_bytes, limit=MAX_COOKIES)
+                cookies = identify_streaming_entries_from_zip(raw_bytes, limit=MAX_COOKIES, archive_name=filename)
             except Exception as exc:
                 err_msg = bot.send_message(chat_id, f"Failed to read zip: {exc} (Auto-deletes in 10s)")
                 bot.schedule_delete(chat_id, err_msg["message_id"], STATUS_TTL_SECONDS)
                 return
         else:
             raw_text = raw_bytes.decode("utf-8", errors="replace")
-            cookies = identify_streaming_entries(raw_text, limit=MAX_COOKIES)
+            cookies = identify_streaming_entries(raw_text, limit=MAX_COOKIES, source_name=filename)
     elif text:
         bot.delete_message(chat_id, msg_id)
         cookies = identify_streaming_entries(text, limit=MAX_COOKIES)
@@ -1850,7 +1908,8 @@ def handle_message(bot, pool, message):
             url, expires, info = item[0], item[1], item[2]
             svc = item[3] if len(item) > 3 else "Netflix"
             cmap = item[4] if len(item) > 4 else None
-            _send_inline_account_card(bot, chat_id, url, expires, info, service=svc, cookies_map=cmap)
+            src = item[5] if len(item) > 5 else None
+            _send_inline_account_card(bot, chat_id, url, expires, info, service=svc, cookies_map=cmap, source=src)
     else:
         output_text = format_results_text(results)
         result_msg = bot.send_document(
@@ -1936,7 +1995,7 @@ async def _hunt_all_chats_coro(client, pool, per_chat_limit=30, progress_cb=None
         msgs_checked += 1
         if msg.document:
             size = getattr(msg.document, "size", 0) or 0
-            fname = (msg.file.name or "") if msg.file else ""
+            fname = (msg.file.name or "").strip() if msg.file else ""
             fname_lower = fname.lower()
             if size <= 0 or size > MAX_UPLOAD_BYTES:
                 return []
@@ -1951,11 +2010,11 @@ async def _hunt_all_chats_coro(client, pool, per_chat_limit=30, progress_cb=None
                 return []
             if fname_lower.endswith(".zip") or raw_bytes.startswith(b"PK\x03\x04"):
                 try:
-                    entries = identify_streaming_entries_from_zip(raw_bytes, limit=MAX_COOKIES)
+                    entries = identify_streaming_entries_from_zip(raw_bytes, limit=MAX_COOKIES, archive_name=fname or "archive.zip")
                 except Exception:
                     return []
             else:
-                entries = identify_streaming_entries(raw_bytes.decode("utf-8", errors="replace"), limit=MAX_COOKIES)
+                entries = identify_streaming_entries(raw_bytes.decode("utf-8", errors="replace"), limit=MAX_COOKIES, source_name=fname or chat_title)
             if entries:
                 found_files.append((chat_title, fname or "file", len(entries)))
             return entries

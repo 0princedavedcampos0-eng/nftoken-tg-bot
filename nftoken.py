@@ -659,6 +659,7 @@ def _detect_any_service(text, source_name=""):
                 m_explicit = _FAST_KEYWORD_RE.search(pair[1])
                 if m_explicit:
                     return _FAST_KEYWORD_MAP[m_explicit.group(1).lower()]
+                return pair[1].strip()[:32], "https://www.google.com"
             continue
         cleaned_lines.append(re.sub(r"\S+@\S+", "", raw_line))
     cleaned_text = "\n".join(cleaned_lines)
@@ -670,13 +671,7 @@ def _detect_any_service(text, source_name=""):
     if "vpn" in f"{source_name}\n{cleaned_text}".lower():
         return "VPN", "https://www.google.com"
 
-    if source_name:
-        base = os.path.splitext(os.path.basename(source_name))[0]
-        cleaned = re.sub(r"[_\-]+", " ", base).strip()
-        if cleaned and cleaned.lower() not in ("cookies", "accounts", "hits", "input", "combo", "output"):
-            return cleaned.title()[:32], "https://www.google.com"
-
-    return "Account", "https://www.google.com"
+    return "Unknown", "https://www.google.com"
 
 
 def _parse_any_netscape_line(line):
@@ -811,7 +806,7 @@ def identify_vpn_entries(text, limit=MAX_COOKIES, source_name=""):
             continue
 
         line_svc, line_url = _detect_any_service(line)
-        if line_svc and line_svc != "Account":
+        if line_svc and line_svc not in ("Account", "Unknown"):
             current_svc = line_svc
             current_url = line_url
 
@@ -831,6 +826,7 @@ def identify_streaming_entries(text, limit=MAX_COOKIES, source_name=""):
     # Extract Netflix entries first via existing parser, then detect other streaming providers.
     entries = []
     seen_keys = set()
+    src_label = source_name.strip() or "Direct Paste"
 
     for nf_entry in extract_cookie_entries(text, limit=limit):
         cid = nf_entry["cookie"]
@@ -844,6 +840,7 @@ def identify_streaming_entries(text, limit=MAX_COOKIES, source_name=""):
                     "cookies": {"NetflixId": cid},
                     "info": nf_entry.get("info") or {},
                     "url": "https://www.netflix.com",
+                    "source": src_label,
                 }
             )
 
@@ -954,6 +951,7 @@ def identify_streaming_entries(text, limit=MAX_COOKIES, source_name=""):
                     "cookies": ck_map,
                     "info": bucket["info"] or current_info,
                     "url": bucket["url"],
+                    "source": src_label,
                 }
             )
 
@@ -962,12 +960,13 @@ def identify_streaming_entries(text, limit=MAX_COOKIES, source_name=""):
             uid = f"{vpn_entry['service']}:{vpn_entry['cookie']}"
             if uid not in seen_keys:
                 seen_keys.add(uid)
+                vpn_entry.setdefault("source", src_label)
                 entries.append(vpn_entry)
 
     return entries[:limit]
 
 
-def identify_streaming_entries_from_zip(zip_source, limit=MAX_COOKIES, _depth=0):
+def identify_streaming_entries_from_zip(zip_source, limit=MAX_COOKIES, _depth=0, archive_name=""):
     if _depth > 2:
         return []
 
@@ -988,10 +987,11 @@ def identify_streaming_entries_from_zip(zip_source, limit=MAX_COOKIES, _depth=0)
                 continue
 
             total_read += len(raw_bytes)
+            inner_name = f"{archive_name}/{info.filename}" if archive_name else info.filename
             if info.filename.lower().endswith(".zip") or raw_bytes.startswith(b"PK\x03\x04"):
                 try:
                     for entry in identify_streaming_entries_from_zip(
-                        raw_bytes, limit=limit - len(found), _depth=_depth + 1
+                        raw_bytes, limit=limit - len(found), _depth=_depth + 1, archive_name=inner_name
                     ):
                         uid = f"{entry['service']}:{entry['cookie']}"
                         if uid not in seen:
@@ -1011,7 +1011,7 @@ def identify_streaming_entries_from_zip(zip_source, limit=MAX_COOKIES, _depth=0)
             if not has_cookie_key and not has_netscape_or_json and not has_cred:
                 continue
 
-            for entry in identify_streaming_entries(text, limit=limit - len(found), source_name=info.filename):
+            for entry in identify_streaming_entries(text, limit=limit - len(found), source_name=inner_name):
                 uid = f"{entry['service']}:{entry['cookie']}"
                 if uid not in seen:
                     seen.add(uid)
