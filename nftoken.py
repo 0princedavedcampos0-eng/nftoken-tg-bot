@@ -645,7 +645,8 @@ def _infer_service_from_domain(domain):
 
 def _detect_any_service(text, source_name=""):
     if source_name:
-        m_name = _FAST_KEYWORD_RE.search(source_name)
+        norm_name = re.sub(r"[_\-]+", " ", source_name)
+        m_name = _FAST_KEYWORD_RE.search(norm_name)
         if m_name:
             return _FAST_KEYWORD_MAP[m_name.group(1).lower()]
 
