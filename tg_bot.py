@@ -215,47 +215,62 @@ class CookiePool:
         wasted = 0
         net_err = 0
 
-        with requests.Session() as session:
-            for skey, svc, cid, cookies_map, info, url in candidates:
-                if svc != "Netflix":
-                    with self._lock:
-                        is_used = (not CYCLE_USED_COOKIES) and (self._hash_cookie(skey) in self._used)
-                        if skey not in self._cookies and not is_used:
-                            self._cookies[skey] = {
-                                "service": svc,
-                                "cookie": cid,
-                                "cookies": cookies_map,
-                                "url": url,
-                                "added_at": now,
-                                "last_checked": now,
-                                "info": info,
-                            }
-                            added += 1
-                    continue
+        nf_candidates = []
+        for skey, svc, cid, cookies_map, info, url in candidates:
+            if svc != "Netflix":
+                with self._lock:
+                    is_used = (not CYCLE_USED_COOKIES) and (self._hash_cookie(skey) in self._used)
+                    if skey not in self._cookies and not is_used:
+                        self._cookies[skey] = {
+                            "service": svc,
+                            "cookie": cid,
+                            "cookies": cookies_map,
+                            "url": url,
+                            "added_at": now,
+                            "last_checked": now,
+                            "info": info,
+                        }
+                        added += 1
+                continue
 
-                if svc == "Netflix" and _is_billing_expired(info):
-                    wasted += 1
-                    continue
+            if _is_billing_expired(info):
+                wasted += 1
+                continue
+            nf_candidates.append((skey, cid, cookies_map, info, url))
 
+        if nf_candidates:
+            def _check_one(item):
+                skey, cid, cookies_map, info, url = item
                 try:
-                    fetch_nftoken(cid, session=session)
-                    with self._lock:
-                        is_used = (not CYCLE_USED_COOKIES) and (self._hash_cookie(skey) in self._used)
-                        if skey not in self._cookies and not is_used:
-                            self._cookies[skey] = {
-                                "service": "Netflix",
-                                "cookie": cid,
-                                "cookies": cookies_map,
-                                "url": url,
-                                "added_at": now,
-                                "last_checked": now,
-                                "info": info,
-                            }
-                            added += 1
+                    fetch_nftoken(cid)
+                    return ("ok", skey, cid, cookies_map, info, url)
                 except ValueError:
-                    wasted += 1
+                    return ("wasted", skey, cid, cookies_map, info, url)
                 except requests.RequestException:
-                    net_err += 1
+                    return ("err", skey, cid, cookies_map, info, url)
+
+            with ThreadPoolExecutor(max_workers=15) as executor:
+                futures = [executor.submit(_check_one, item) for item in nf_candidates]
+                for fut in as_completed(futures):
+                    status, skey, cid, cookies_map, info, url = fut.result()
+                    if status == "ok":
+                        with self._lock:
+                            is_used = (not CYCLE_USED_COOKIES) and (self._hash_cookie(skey) in self._used)
+                            if skey not in self._cookies and not is_used:
+                                self._cookies[skey] = {
+                                    "service": "Netflix",
+                                    "cookie": cid,
+                                    "cookies": cookies_map,
+                                    "url": url,
+                                    "added_at": now,
+                                    "last_checked": now,
+                                    "info": info,
+                                }
+                                added += 1
+                    elif status == "wasted":
+                        wasted += 1
+                    else:
+                        net_err += 1
 
         with self._lock:
             if added:
