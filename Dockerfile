@@ -11,6 +11,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
     && pip install --no-cache-dir -r requirements.txt \
     && playwright install chromium --with-deps
 
-COPY nftoken.py tg_bot.py ./
+COPY nftoken.py tg_bot.py auth_tg_account.py ./
 
 CMD ["python", "tg_bot.py"]

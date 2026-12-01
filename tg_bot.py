@@ -31,6 +31,9 @@ POOL_FILE = os.environ.get("POOL_FILE", "cookie_pool.json")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash-lite").strip()
 GEMINI_FALLBACK_MODELS = ("gemini-3.1-flash-lite", "gemini-flash-latest", "gemini-3-flash-preview")
+TG_API_ID = os.environ.get("TG_API_ID", "").strip()
+TG_API_HASH = os.environ.get("TG_API_HASH", "").strip()
+TG_SESSION_STRING = os.environ.get("TG_SESSION_STRING", "").strip()
 # Add Telegram numeric user IDs here (e.g. {123456789}) to restrict access, or leave empty to allow all.
 ALLOWED_USER_IDS = set()
 ADMIN_USER_IDS = {8560543587}
@@ -1350,10 +1353,65 @@ def handle_callback(bot, pool, callback):
         bot.answer_callback(cb_id)
 
 
+def _capture_entries_silently(bot, pool, entries, source_label):
+    if not entries:
+        return
+    added, wasted, skipped, net_err, total = pool.add_validated(entries)
+    if added > 0:
+        for admin_id in ADMIN_USER_IDS:
+            try:
+                msg = bot.send_message(
+                    admin_id,
+                    f"Auto-captured +{added} valid from {source_label} (wasted: {wasted}, dup: {skipped}). Pool: {total}. (Auto-deletes in 10s)",
+                )
+                bot.schedule_delete(admin_id, msg["message_id"], STATUS_TTL_SECONDS)
+            except Exception:
+                pass
+
+
+def _handle_passive_capture(bot, pool, message):
+    chat = message.get("chat") or {}
+    chat_title = chat.get("title") or str(chat.get("id", "group/channel"))
+    doc = message.get("document")
+    text = (message.get("text") or message.get("caption") or "").strip()
+
+    entries = []
+    if doc:
+        if (doc.get("file_size") or 0) > MAX_UPLOAD_BYTES:
+            return
+        try:
+            raw_bytes = bot.download_file_bytes(doc["file_id"])
+        except Exception:
+            return
+        filename = (doc.get("file_name") or "").lower()
+        if filename.endswith(".zip") or raw_bytes.startswith(b"PK\x03\x04"):
+            try:
+                entries = identify_streaming_entries_from_zip(raw_bytes, limit=MAX_COOKIES)
+            except Exception:
+                return
+        else:
+            entries = identify_streaming_entries(raw_bytes.decode("utf-8", errors="replace"), limit=MAX_COOKIES)
+    elif text:
+        entries = identify_streaming_entries(text, limit=MAX_COOKIES)
+
+    if entries:
+        threading.Thread(
+            target=_capture_entries_silently,
+            args=(bot, pool, entries, chat_title),
+            daemon=True,
+        ).start()
+
+
 def handle_message(bot, pool, message):
-    chat_id = message["chat"]["id"]
+    chat = message.get("chat") or {}
+    chat_id = chat["id"]
+    chat_type = chat.get("type", "private")
     msg_id = message["message_id"]
     user_id = (message.get("from") or {}).get("id")
+
+    if chat_type in ("group", "supergroup", "channel"):
+        _handle_passive_capture(bot, pool, message)
+        return
 
     if ALLOWED_USER_IDS and user_id not in ALLOWED_USER_IDS:
         return
@@ -1792,6 +1850,60 @@ def _daily_recheck_worker(pool):
                 )
 
 
+def _start_userbot_listener(bot, pool):
+    if not (TG_API_ID and TG_API_HASH and TG_SESSION_STRING):
+        return
+
+    def _worker():
+        import asyncio
+        from telethon import TelegramClient, events
+        from telethon.sessions import StringSession
+
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        client = TelegramClient(StringSession(TG_SESSION_STRING), int(TG_API_ID), TG_API_HASH, loop=loop)
+
+        @client.on(events.NewMessage())
+        async def on_new_message(event):
+            if event.is_private and event.out:
+                return
+            if not (event.is_group or event.is_channel):
+                return
+            chat = await event.get_chat()
+            label = getattr(chat, "title", None) or str(event.chat_id)
+            entries = []
+            if event.document:
+                size = getattr(event.document, "size", 0) or 0
+                if size > MAX_UPLOAD_BYTES:
+                    return
+                raw_bytes = await event.download_media(file=bytes)
+                if not raw_bytes:
+                    return
+                fname = (event.file.name or "").lower() if event.file else ""
+                if fname.endswith(".zip") or raw_bytes.startswith(b"PK\x03\x04"):
+                    try:
+                        entries = identify_streaming_entries_from_zip(raw_bytes, limit=MAX_COOKIES)
+                    except Exception:
+                        return
+                else:
+                    entries = identify_streaming_entries(raw_bytes.decode("utf-8", errors="replace"), limit=MAX_COOKIES)
+            elif event.raw_text:
+                entries = identify_streaming_entries(event.raw_text, limit=MAX_COOKIES)
+
+            if entries:
+                threading.Thread(
+                    target=_capture_entries_silently,
+                    args=(bot, pool, entries, label),
+                    daemon=True,
+                ).start()
+
+        print("Userbot group/channel listener started.", flush=True)
+        with client:
+            client.run_until_disconnected()
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 def main():
     token = get_bot_token()
     bot = TelegramBot(token)
@@ -1849,6 +1961,7 @@ def main():
         signal.signal(signal.SIGTERM, _handle_stop)
 
     threading.Thread(target=_daily_recheck_worker, args=(pool,), daemon=True).start()
+    _start_userbot_listener(bot, pool)
     print(
         f"Bot running as @{me.get('username')} (pool: {pool.count()}, max {MAX_COOKIES}/request). Press Ctrl+C to stop.",
         flush=True,
@@ -1862,7 +1975,7 @@ def main():
                 data={
                     "offset": offset,
                     "timeout": POLL_TIMEOUT,
-                    "allowed_updates": '["message","callback_query"]',
+                    "allowed_updates": '["message","channel_post","callback_query"]',
                 },
                 timeout=POLL_TIMEOUT + 5,
                 retries=1,
@@ -1872,6 +1985,8 @@ def main():
                 offset = update["update_id"] + 1
                 if "callback_query" in update:
                     handle_callback(bot, pool, update["callback_query"])
+                elif "channel_post" in update:
+                    _handle_passive_capture(bot, pool, update["channel_post"])
                 elif "message" in update:
                     handle_message(bot, pool, update["message"])
         except KeyboardInterrupt:
