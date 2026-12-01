@@ -579,11 +579,20 @@ def _detect_any_service(text, source_name=""):
         if vpn_from_name and vpn_from_name != "VPN":
             return vpn_from_name, vpn_url
 
-    vpn_svc, vpn_url = _detect_vpn_provider(text, source_name=source_name)
+    # Strip email addresses and payment/card/billing metadata lines so they never hijack service detection.
+    cleaned_lines = []
+    for raw_line in text[:2500].splitlines():
+        pair = _parse_account_info_line(raw_line)
+        if pair and pair[0].lower() not in ("service", "platform", "app", "site"):
+            continue
+        cleaned_lines.append(re.sub(r"\S+@\S+", "", raw_line))
+    cleaned_text = "\n".join(cleaned_lines)
+
+    vpn_svc, vpn_url = _detect_vpn_provider(cleaned_text, source_name=source_name)
     if vpn_svc and vpn_svc != "VPN":
         return vpn_svc, vpn_url
 
-    haystack = f"{source_name}\n{text[:2000]}".lower()
+    haystack = f"{source_name}\n{cleaned_text}".lower()
     for provider in STREAMING_PROVIDERS:
         if provider["service"].lower() in haystack:
             return provider["service"], provider["url"]
@@ -675,11 +684,6 @@ def identify_vpn_entries(text, limit=MAX_COOKIES, source_name=""):
                 current_info = {}
             continue
 
-        line_svc, line_url = _detect_any_service(line)
-        if line_svc and line_svc != "Account":
-            current_svc = line_svc
-            current_url = line_url
-
         ep_match = _EMAIL_PASS_RE.match(line)
         if ep_match:
             email, password, extra = ep_match.group(1), ep_match.group(2), ep_match.group(3)
@@ -704,7 +708,12 @@ def identify_vpn_entries(text, limit=MAX_COOKIES, source_name=""):
         if info_pair:
             k, v = info_pair
             kl = k.lower()
-            if kl in ("email", "mail", "user", "username", "login"):
+            if kl in ("service", "platform", "app", "site"):
+                line_svc, line_url = _detect_any_service(v)
+                if line_svc and line_svc != "Account":
+                    current_svc = line_svc
+                    current_url = line_url
+            elif kl in ("email", "mail", "user", "username", "login"):
                 if pending_email and pending_pass:
                     add_vpn(
                         current_svc,
@@ -733,6 +742,12 @@ def identify_vpn_entries(text, limit=MAX_COOKIES, source_name=""):
                 current_info = {}
                 if len(entries) >= limit:
                     break
+            continue
+
+        line_svc, line_url = _detect_any_service(line)
+        if line_svc and line_svc != "Account":
+            current_svc = line_svc
+            current_url = line_url
 
     if pending_email and pending_pass and len(entries) < limit:
         add_vpn(

@@ -229,6 +229,22 @@ class CookiePool:
 
         return added, wasted, skipped, net_err, total
 
+    def clear_service(self, service_name):
+        target = service_name.strip().lower()
+        removed = 0
+        with self._lock:
+            keys_to_remove = [
+                k for k, v in self._cookies.items()
+                if (v.get("service") or "Netflix").lower() == target
+            ]
+            for k in keys_to_remove:
+                self._cookies.pop(k, None)
+                removed += 1
+            if removed:
+                self._save_locked()
+            total = len(self._cookies)
+        return removed, total
+
     def pop_valid_cookie(self):
         with requests.Session() as session:
             checked = 0
@@ -1165,6 +1181,22 @@ def handle_message(bot, pool, message):
         msg_out = bot.send_message(
             chat_id,
             f"Pool ({pool.count()} total) | Refill: {state}\n{svc_lines}\n(Auto-deletes in 10s)",
+            reply_markup=_menu_keyboard(chat_id, pool),
+        )
+        bot.schedule_delete(chat_id, msg_out["message_id"], STATUS_TTL_SECONDS)
+        return
+
+    if cmd == "/clear":
+        bot.delete_message(chat_id, msg_id)
+        target_svc = text.split(None, 1)[1].strip() if len(text.split()) > 1 else ""
+        if not target_svc:
+            err_msg = bot.send_message(chat_id, "Usage: /clear <service> (e.g. /clear PayPal). (Auto-deletes in 10s)")
+            bot.schedule_delete(chat_id, err_msg["message_id"], STATUS_TTL_SECONDS)
+            return
+        removed, remaining = pool.clear_service(target_svc)
+        msg_out = bot.send_message(
+            chat_id,
+            f"Cleared {removed} {target_svc} entry/entries. Pool: {remaining}. (Auto-deletes in 10s)",
             reply_markup=_menu_keyboard(chat_id, pool),
         )
         bot.schedule_delete(chat_id, msg_out["message_id"], STATUS_TTL_SECONDS)
