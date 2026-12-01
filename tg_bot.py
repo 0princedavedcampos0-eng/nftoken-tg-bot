@@ -787,20 +787,29 @@ def _login_keyboard(url):
 REFILL_CHATS = set()
 
 
-def _menu_keyboard(chat_id):
+def _menu_keyboard(chat_id, pool=None):
     refill_label = "Refill Mode: ON" if chat_id in REFILL_CHATS else "Refill Mode: OFF"
-    return {
-        "inline_keyboard": [
-            [
-                {"text": "Generate", "callback_data": "generate:1"},
-                {"text": "Pool Status", "callback_data": "pool"},
-            ],
-            [
-                {"text": refill_label, "callback_data": "refill:toggle"},
-                {"text": "Recheck Now", "callback_data": "recheck"},
-            ],
-        ]
-    }
+    rows = []
+    if pool is not None:
+        counts = sorted(pool.service_counts().items(), key=lambda x: (-x[1], x[0]))
+        pair = []
+        for svc, cnt in counts[:8]:
+            pair.append({"text": f"{svc} ({cnt})", "callback_data": f"generate:1:{svc}"})
+            if len(pair) == 2:
+                rows.append(pair)
+                pair = []
+        if pair:
+            rows.append(pair)
+    if not rows:
+        rows.append([{"text": "Generate", "callback_data": "generate:1"}])
+    rows.append([
+        {"text": "Pool Status", "callback_data": "pool"},
+        {"text": refill_label, "callback_data": "refill:toggle"},
+    ])
+    rows.append([
+        {"text": "Recheck Now", "callback_data": "recheck"},
+    ])
+    return {"inline_keyboard": rows}
 
 
 def _send_inline_account_card(bot, chat_id, url, expires, info, service="Netflix", cookies_map=None):
@@ -944,10 +953,15 @@ def extract_from_image_with_gemini(image_bytes, mime_type="image/jpeg"):
 
 def _run_refill_async(bot, pool, chat_id, cookies):
     added, wasted, skipped, net_err, total = pool.add_validated(cookies)
+    groups = {}
+    for item in cookies:
+        svc = item.get("service", "Netflix") if isinstance(item, dict) else "Netflix"
+        groups[svc] = groups.get(svc, 0) + 1
+    grp_text = ", ".join(f"{k}: {v}" for k, v in groups.items())
     msg_out = bot.send_message(
         chat_id,
-        f"Refill done: +{added} valid, {wasted} wasted, {skipped} dup/used, {net_err} net err. Pool: {total}. (Auto-deletes in 10s)",
-        reply_markup=_menu_keyboard(chat_id),
+        f"Refill done ({grp_text}): +{added} valid, {wasted} wasted, {skipped} dup/used, {net_err} net err. Pool: {total}. (Auto-deletes in 10s)",
+        reply_markup=_menu_keyboard(chat_id, pool),
     )
     bot.schedule_delete(chat_id, msg_out["message_id"], STATUS_TTL_SECONDS)
 
@@ -1004,12 +1018,16 @@ def handle_callback(bot, pool, callback):
     data = callback.get("data") or ""
     if data.startswith("generate:"):
         bot.answer_callback(cb_id, "Generating...")
+        parts = data.split(":", 2)
         try:
-            count = max(1, min(50, int(data.split(":", 1)[1])))
+            count = max(1, min(50, int(parts[1])))
         except ValueError:
             count = 1
-        status_msg = bot.send_message(chat_id, f"Checking pool for {count} valid cookie(s)...")
-        results, wasted, remaining = pool.pop_valid(count)
+        target_svc = parts[2].strip() if len(parts) == 3 and parts[2].strip() else None
+        filters = {"Service": target_svc} if target_svc else None
+        label = target_svc or "valid"
+        status_msg = bot.send_message(chat_id, f"Checking pool for {count} {label} entry/entries...")
+        results, wasted, remaining = pool.pop_valid(count, filters=filters)
         _send_generated_results(bot, chat_id, status_msg["message_id"], results, wasted, remaining)
     elif data == "refill:toggle":
         if chat_id in REFILL_CHATS:
@@ -1021,8 +1039,8 @@ def handle_callback(bot, pool, callback):
         bot.answer_callback(cb_id, f"Refill Mode: {state}")
         status_msg = bot.send_message(
             chat_id,
-            f"Refill Mode is now {state}. Pool: {pool.count()} cookie(s). (Auto-deletes in 10s)",
-            reply_markup=_menu_keyboard(chat_id),
+            f"Refill Mode is now {state}. Pool: {pool.count()} entry/entries. (Auto-deletes in 10s)",
+            reply_markup=_menu_keyboard(chat_id, pool),
         )
         bot.schedule_delete(chat_id, status_msg["message_id"], STATUS_TTL_SECONDS)
     elif data == "tv_prompt":
@@ -1035,10 +1053,11 @@ def handle_callback(bot, pool, callback):
     elif data == "pool":
         bot.answer_callback(cb_id)
         state = "ON" if chat_id in REFILL_CHATS else "OFF"
+        svc_lines = "\n".join(f"• {k}: {v}" for k, v in sorted(pool.service_counts().items(), key=lambda x: (-x[1], x[0]))) or "• empty"
         status_msg = bot.send_message(
             chat_id,
-            f"Pool: {pool.count()} cookie(s) | Refill Mode: {state} (Auto-deletes in 10s)",
-            reply_markup=_menu_keyboard(chat_id),
+            f"Pool ({pool.count()} total) | Refill: {state}\n{svc_lines}\n(Auto-deletes in 10s)",
+            reply_markup=_menu_keyboard(chat_id, pool),
         )
         bot.schedule_delete(chat_id, status_msg["message_id"], STATUS_TTL_SECONDS)
     elif data == "recheck":
@@ -1071,7 +1090,7 @@ def handle_message(bot, pool, message):
             chat_id,
             (
                 f"Pool: {pool.count()} entry/entries | Rechecks every 24h\n"
-                "/generate [n] - get NFTOKEN or account from pool\n"
+                "/generate [service] [n] - get NFTOKEN or account from group\n"
                 "/tv <code> - link 6-digit Netflix TV code\n"
                 "/ai <query> - filter pool or run commands with AI\n"
                 "/refill [on|off] - store cookies/accounts (text, .txt, .json, .zip, photo)\n"
@@ -1079,7 +1098,7 @@ def handle_message(bot, pool, message):
                 "/recheck - validate all stored Netflix cookies now\n"
                 "Warning: inputs delete immediately, status in 10s, results in 10m."
             ),
-            reply_markup=_menu_keyboard(chat_id),
+            reply_markup=_menu_keyboard(chat_id, pool),
         )
         bot.schedule_delete(chat_id, help_msg["message_id"], RESULT_TTL_SECONDS)
         return
@@ -1124,24 +1143,29 @@ def handle_message(bot, pool, message):
 
     if cmd in ("/generate", "/gen"):
         bot.delete_message(chat_id, msg_id)
-        parts = text.split()
-        try:
-            count = max(1, min(50, int(parts[1]))) if len(parts) > 1 else 1
-        except ValueError:
-            count = 1
-        status_msg = bot.send_message(chat_id, f"Checking pool for {count} valid cookie(s)...")
-        results, wasted, remaining = pool.pop_valid(count)
+        parts = text.split()[1:]
+        count = 1
+        target_svc = None
+        for p in parts:
+            if p.isdigit():
+                count = max(1, min(50, int(p)))
+            else:
+                target_svc = p if target_svc is None else f"{target_svc} {p}"
+        filters = {"Service": target_svc} if target_svc else None
+        label = target_svc or "valid"
+        status_msg = bot.send_message(chat_id, f"Checking pool for {count} {label} entry/entries...")
+        results, wasted, remaining = pool.pop_valid(count, filters=filters)
         _send_generated_results(bot, chat_id, status_msg["message_id"], results, wasted, remaining)
         return
 
     if cmd in ("/pool", "/status"):
         bot.delete_message(chat_id, msg_id)
         state = "ON" if chat_id in REFILL_CHATS else "OFF"
-        svc_summary = ", ".join(f"{k}: {v}" for k, v in pool.service_counts().items()) or "empty"
+        svc_lines = "\n".join(f"• {k}: {v}" for k, v in sorted(pool.service_counts().items(), key=lambda x: (-x[1], x[0]))) or "• empty"
         msg_out = bot.send_message(
             chat_id,
-            f"Pool: {pool.count()} ({svc_summary}) | Refill Mode: {state} (Auto-deletes in 10s)",
-            reply_markup=_menu_keyboard(chat_id),
+            f"Pool ({pool.count()} total) | Refill: {state}\n{svc_lines}\n(Auto-deletes in 10s)",
+            reply_markup=_menu_keyboard(chat_id, pool),
         )
         bot.schedule_delete(chat_id, msg_out["message_id"], STATUS_TTL_SECONDS)
         return

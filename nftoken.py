@@ -165,11 +165,11 @@ _ALL_STREAMING_KEYS = tuple(
 )
 
 VPN_PROVIDERS = [
-    ("NordVPN", ("nordvpn", "nordaccount"), "https://my.nordaccount.com"),
-    ("ExpressVPN", ("expressvpn",), "https://www.expressvpn.com/sign-in"),
-    ("Surfshark", ("surfshark",), "https://my.surfshark.com"),
+    ("NordVPN", ("nordvpn", "nord vpn", "nordaccount"), "https://my.nordaccount.com"),
+    ("ExpressVPN", ("expressvpn", "express vpn"), "https://www.expressvpn.com/sign-in"),
+    ("Surfshark", ("surfshark", "surf shark"), "https://my.surfshark.com"),
     ("ProtonVPN", ("protonvpn", "proton vpn"), "https://account.protonvpn.com"),
-    ("CyberGhost", ("cyberghost",), "https://account.cyberghostvpn.com"),
+    ("CyberGhost", ("cyberghost", "cyber ghost"), "https://account.cyberghostvpn.com"),
     ("Mullvad", ("mullvad",), "https://mullvad.net/account"),
     ("Windscribe", ("windscribe",), "https://windscribe.com/login"),
     ("IPVanish", ("ipvanish",), "https://my.ipvanish.com"),
@@ -574,6 +574,11 @@ def _infer_service_from_domain(domain):
 
 
 def _detect_any_service(text, source_name=""):
+    if source_name:
+        vpn_from_name, vpn_url = _detect_vpn_provider("", source_name=source_name)
+        if vpn_from_name and vpn_from_name != "VPN":
+            return vpn_from_name, vpn_url
+
     vpn_svc, vpn_url = _detect_vpn_provider(text, source_name=source_name)
     if vpn_svc and vpn_svc != "VPN":
         return vpn_svc, vpn_url
