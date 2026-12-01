@@ -1070,12 +1070,13 @@ def handle_message(bot, pool, message):
         help_msg = bot.send_message(
             chat_id,
             (
-                f"Pool: {pool.count()} cookie(s) | Rechecks every 24h\n"
-                "/generate [n] - get NFTOKEN from valid pool cookie\n"
-                "/tv <code> - link 6-digit TV code (or just paste the 6 digits)\n"
-                "/refill [on|off] - store sent cookies into pool\n"
-                "/pool - check pool count\n"
-                "/recheck - validate all pool cookies now\n"
+                f"Pool: {pool.count()} entry/entries | Rechecks every 24h\n"
+                "/generate [n] - get NFTOKEN or account from pool\n"
+                "/tv <code> - link 6-digit Netflix TV code\n"
+                "/ai <query> - filter pool or run commands with AI\n"
+                "/refill [on|off] - store cookies/accounts (text, .txt, .json, .zip, photo)\n"
+                "/pool - show stored counts by service\n"
+                "/recheck - validate all stored Netflix cookies now\n"
                 "Warning: inputs delete immediately, status in 10s, results in 10m."
             ),
             reply_markup=_menu_keyboard(chat_id),
@@ -1392,11 +1393,13 @@ def main():
             "setMyCommands",
             data={
                 "commands": json.dumps([
-                    {"command": "generate", "description": "Get NFTOKEN from valid pool cookie"},
-                    {"command": "refill", "description": "Toggle refill mode to store cookies"},
-                    {"command": "pool", "description": "Show stored cookie count"},
-                    {"command": "recheck", "description": "Validate all stored cookies now"},
-                    {"command": "menu", "description": "Show control buttons"},
+                    {"command": "generate", "description": "Get NFTOKEN or account from pool"},
+                    {"command": "tv", "description": "Link 6-digit Netflix TV code"},
+                    {"command": "ai", "description": "Natural-language filter & commands"},
+                    {"command": "refill", "description": "Toggle refill mode to store accounts"},
+                    {"command": "pool", "description": "Show stored count by service"},
+                    {"command": "recheck", "description": "Validate all stored Netflix cookies"},
+                    {"command": "menu", "description": "Show control buttons & help"},
                 ])
             },
         )
