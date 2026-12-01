@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import html
 import io
@@ -25,6 +26,8 @@ from nftoken import (
 
 TOKEN_FILE = "bot_token.txt"
 POOL_FILE = os.environ.get("POOL_FILE", "cookie_pool.json")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
 # Add Telegram numeric user IDs here (e.g. {123456789}) to restrict access, or leave empty to allow all.
 ALLOWED_USER_IDS = set()
 INLINE_LIMIT = 5
@@ -203,7 +206,33 @@ class CookiePool:
                         self._save_locked()
                     return None
 
-    def pop_valid(self, count=1):
+    @staticmethod
+    def _matches_filters(info, filters):
+        if not filters:
+            return True
+        info_lower = {str(k).lower(): str(v).lower() for k, v in (info or {}).items()}
+        for fk, fv in filters.items():
+            if not fv:
+                continue
+            target = str(fv).lower()
+            fk_lower = str(fk).lower()
+            if fk_lower in info_lower:
+                if target not in info_lower[fk_lower]:
+                    return False
+            else:
+                if not any(target in val for val in info_lower.values()):
+                    return False
+        return True
+
+    def count_matching(self, filters=None):
+        with self._lock:
+            if not filters:
+                return len(self._cookies)
+            return sum(
+                1 for data in self._cookies.values() if self._matches_filters(data.get("info"), filters)
+            )
+
+    def pop_valid(self, count=1, filters=None):
         results = []
         wasted = 0
         with requests.Session() as session:
@@ -212,7 +241,13 @@ class CookiePool:
                 with self._lock:
                     if not self._cookies or checked >= len(self._cookies):
                         break
-                    cid = next(iter(self._cookies))
+                    cid = None
+                    for candidate_cid, candidate_data in self._cookies.items():
+                        if self._matches_filters(candidate_data.get("info"), filters):
+                            cid = candidate_cid
+                            break
+                    if cid is None:
+                        break
                     entry_data = self._cookies.pop(cid)
                     self._save_locked()
 
@@ -735,6 +770,59 @@ def _send_generated_results(bot, chat_id, status_msg_id, results, wasted, remain
         bot.schedule_delete(chat_id, result_msg["message_id"], RESULT_TTL_SECONDS)
 
 
+def _gemini_generate_json(parts):
+    if not GEMINI_API_KEY:
+        raise RuntimeError("GEMINI_API_KEY is not set.")
+
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+    )
+    payload = {
+        "contents": [{"parts": parts}],
+        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
+    }
+    resp = requests.post(url, json=payload, timeout=30)
+    resp.raise_for_status()
+    data = resp.json()
+    text = (
+        (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [{}])[0].get("text")
+        or "{}"
+    )
+    return json.loads(text)
+
+
+def ask_gemini_intent(user_text, pool_count):
+    prompt = (
+        "You are an intent parser for a Netflix NFTOKEN Telegram bot.\n"
+        f"Current pool size: {pool_count}.\n"
+        "Return ONLY JSON with keys:\n"
+        '- "action": one of "generate", "pool_stats", "recheck", "refill_on", "refill_off", "tv", "reply"\n'
+        '- "count": integer 1..50 (default 1)\n'
+        '- "filters": object of optional account filters like {"Country":"DE","Plan":"Premium","Quality":"UHD"}\n'
+        '- "tv_code": string of 6-8 digits if action is "tv"\n'
+        '- "reply": short 1-sentence answer if action is "reply"\n'
+        f"User message: {user_text}"
+    )
+    return _gemini_generate_json([{"text": prompt}])
+
+
+def extract_from_image_with_gemini(image_bytes, mime_type="image/jpeg"):
+    prompt = (
+        "Extract any Netflix cookie (NetflixId), 6-8 digit TV code, or account details "
+        "(Name, Email, Country, Plan, Quality, Streams, Price, Profiles) from this image.\n"
+        "Return ONLY JSON with keys: "
+        '{"netflix_id": string_or_null, "tv_code": string_or_null, "info": object}.'
+    )
+    b64 = base64.b64encode(image_bytes).decode("ascii")
+    return _gemini_generate_json(
+        [
+            {"text": prompt},
+            {"inlineData": {"mimeType": mime_type, "data": b64}},
+        ]
+    )
+
+
 def _run_refill_async(bot, pool, chat_id, cookies):
     added, wasted, skipped, net_err, total = pool.add_validated(cookies)
     msg_out = bot.send_message(
@@ -947,7 +1035,127 @@ def handle_message(bot, pool, message):
         ).start()
         return
 
+    if cmd == "/ai":
+        bot.delete_message(chat_id, msg_id)
+        query = text.split(None, 1)[1].strip() if len(text.split()) > 1 else ""
+        if not query:
+            err_msg = bot.send_message(
+                chat_id,
+                "Usage: /ai give me a DE UHD account (or just type a natural request). (Auto-deletes in 10s)",
+            )
+            bot.schedule_delete(chat_id, err_msg["message_id"], STATUS_TTL_SECONDS)
+            return
+        text = query
+        cmd = ""
+
+    if text and not cmd and not doc and not message.get("photo"):
+        # Check if text contains any cookie first; if not, route natural language to Gemini AI.
+        if not extract_cookie_entries(text, limit=1):
+            bot.delete_message(chat_id, msg_id)
+            if not GEMINI_API_KEY:
+                err_msg = bot.send_message(
+                    chat_id,
+                    "No cookie found. Set GEMINI_API_KEY to enable AI natural commands. (Auto-deletes in 10s)",
+                )
+                bot.schedule_delete(chat_id, err_msg["message_id"], STATUS_TTL_SECONDS)
+                return
+
+            status_msg = bot.send_message(chat_id, "Thinking...")
+            try:
+                intent = ask_gemini_intent(text, pool.count())
+            except Exception as exc:
+                bot.edit_message(chat_id, status_msg["message_id"], f"AI error: {exc} (Auto-deletes in 10s)")
+                bot.schedule_delete(chat_id, status_msg["message_id"], STATUS_TTL_SECONDS)
+                return
+
+            action = intent.get("action")
+            filters = intent.get("filters") if isinstance(intent.get("filters"), dict) else None
+            count = max(1, min(50, int(intent.get("count") or 1)))
+
+            if action == "generate":
+                bot.edit_message(chat_id, status_msg["message_id"], f"Checking pool for {count} matching cookie(s)...")
+                results, wasted, remaining = pool.pop_valid(count, filters=filters)
+                _send_generated_results(bot, chat_id, status_msg["message_id"], results, wasted, remaining)
+            elif action == "pool_stats":
+                matched = pool.count_matching(filters)
+                bot.edit_message(
+                    chat_id,
+                    status_msg["message_id"],
+                    f"Matching cookies: {matched} | Total pool: {pool.count()}. (Auto-deletes in 10s)",
+                )
+                bot.schedule_delete(chat_id, status_msg["message_id"], STATUS_TTL_SECONDS)
+            elif action == "recheck":
+                bot.edit_message(chat_id, status_msg["message_id"], f"Rechecking {pool.count()} cookie(s)...")
+                threading.Thread(
+                    target=_run_recheck_async,
+                    args=(bot, pool, chat_id, status_msg["message_id"]),
+                    daemon=True,
+                ).start()
+            elif action == "refill_on":
+                REFILL_CHATS.add(chat_id)
+                bot.edit_message(chat_id, status_msg["message_id"], "Refill Mode: ON. (Auto-deletes in 10s)")
+                bot.schedule_delete(chat_id, status_msg["message_id"], STATUS_TTL_SECONDS)
+            elif action == "refill_off":
+                REFILL_CHATS.discard(chat_id)
+                bot.edit_message(chat_id, status_msg["message_id"], "Refill Mode: OFF. (Auto-deletes in 10s)")
+                bot.schedule_delete(chat_id, status_msg["message_id"], STATUS_TTL_SECONDS)
+            elif action == "tv" and intent.get("tv_code"):
+                clean_code = re.sub(r"[\s\-]+", "", str(intent["tv_code"]))
+                bot.edit_message(chat_id, status_msg["message_id"], f"Auto-logging TV code {clean_code}...")
+                threading.Thread(
+                    target=_run_tv_login_async,
+                    args=(bot, pool, chat_id, status_msg["message_id"], clean_code),
+                    daemon=True,
+                ).start()
+            else:
+                reply_text = intent.get("reply") or "Ready. Send cookies, /generate, or a 6-digit TV code."
+                bot.edit_message(chat_id, status_msg["message_id"], f"{reply_text} (Auto-deletes in 10s)")
+                bot.schedule_delete(chat_id, status_msg["message_id"], STATUS_TTL_SECONDS)
+            return
+
     cookies = []
+    photos = message.get("photo")
+    if photos and not doc:
+        bot.delete_message(chat_id, msg_id)
+        if not GEMINI_API_KEY:
+            err_msg = bot.send_message(
+                chat_id,
+                "Set GEMINI_API_KEY to extract cookies/TV codes from screenshots. (Auto-deletes in 10s)",
+            )
+            bot.schedule_delete(chat_id, err_msg["message_id"], STATUS_TTL_SECONDS)
+            return
+
+        status_msg = bot.send_message(chat_id, "Scanning image with AI...")
+        try:
+            img_bytes = bot.download_file_bytes(photos[-1]["file_id"])
+            extracted = extract_from_image_with_gemini(img_bytes)
+        except Exception as exc:
+            bot.edit_message(chat_id, status_msg["message_id"], f"AI image scan failed: {exc} (Auto-deletes in 10s)")
+            bot.schedule_delete(chat_id, status_msg["message_id"], STATUS_TTL_SECONDS)
+            return
+
+        tv_code = extracted.get("tv_code")
+        nid = extracted.get("netflix_id")
+        info = extracted.get("info") if isinstance(extracted.get("info"), dict) else {}
+
+        if tv_code and re.fullmatch(r"\d{6,8}", re.sub(r"[\s\-]+", "", str(tv_code))):
+            clean_code = re.sub(r"[\s\-]+", "", str(tv_code))
+            bot.edit_message(chat_id, status_msg["message_id"], f"Auto-logging TV code {clean_code}...")
+            threading.Thread(
+                target=_run_tv_login_async,
+                args=(bot, pool, chat_id, status_msg["message_id"], clean_code),
+                daemon=True,
+            ).start()
+            return
+
+        if nid and len(str(nid)) >= 10:
+            bot.schedule_delete(chat_id, status_msg["message_id"], 1)
+            cookies = [{"cookie": str(nid).strip(), "info": info}]
+        else:
+            bot.edit_message(chat_id, status_msg["message_id"], "No NetflixId or TV code found in image. (Auto-deletes in 10s)")
+            bot.schedule_delete(chat_id, status_msg["message_id"], STATUS_TTL_SECONDS)
+            return
+
     if doc:
         if (doc.get("file_size") or 0) > MAX_UPLOAD_BYTES:
             bot.delete_message(chat_id, msg_id)
