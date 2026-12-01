@@ -1896,96 +1896,157 @@ _HUNT_LOCK = threading.Lock()
 HUNT_INTERVAL_SECONDS = 1800
 
 
-async def _hunt_all_chats_coro(client, pool, per_chat_limit=30):
+async def _hunt_all_chats_coro(client, pool, per_chat_limit=30, progress_cb=None):
     import asyncio
 
-    sem = asyncio.Semaphore(8)
+    sem = asyncio.Semaphore(6)
     chats_scanned = 0
     msgs_checked = 0
-    collected = []
+    total_added = 0
+    total_wasted = 0
+    total_skipped = 0
+    total_net_err = 0
+    found_files = []  # [(chat_title, fname, count)]
+    last_edit = 0.0
 
-    async def _extract_from_msg(msg):
+    def _report(current_chat, force=False):
+        nonlocal last_edit
+        if not progress_cb:
+            return
+        now = time.time()
+        if not force and (now - last_edit) < 2.5:
+            return
+        last_edit = now
+        progress_cb(
+            f"Hunting... [{chats_scanned}/{total_chats} chats] | "
+            f"Files: {len(found_files)} | +{total_added} valid | {current_chat[:28]}"
+        )
+
+    dialogs = []
+    async for dialog in client.iter_dialogs():
+        if dialog.is_group or dialog.is_channel:
+            dialogs.append(dialog)
+    total_chats = len(dialogs)
+    _report("starting", force=True)
+
+    valid_exts = (".txt", ".json", ".zip", ".log", ".cookies", ".cookie", ".csv", ".tsv")
+
+    async def _extract_from_msg(msg, chat_title):
         nonlocal msgs_checked
         msgs_checked += 1
         if msg.document:
             size = getattr(msg.document, "size", 0) or 0
-            if size > MAX_UPLOAD_BYTES:
+            fname = (msg.file.name or "") if msg.file else ""
+            fname_lower = fname.lower()
+            if size <= 0 or size > MAX_UPLOAD_BYTES:
                 return []
-            async with sem:
-                raw_bytes = await msg.download_media(file=bytes)
+            if fname_lower and not fname_lower.endswith(valid_exts):
+                return []
+            try:
+                async with sem:
+                    raw_bytes = await asyncio.wait_for(msg.download_media(file=bytes), timeout=20)
+            except Exception:
+                return []
             if not raw_bytes:
                 return []
-            fname = (msg.file.name or "").lower() if msg.file else ""
-            if fname.endswith(".zip") or raw_bytes.startswith(b"PK\x03\x04"):
+            if fname_lower.endswith(".zip") or raw_bytes.startswith(b"PK\x03\x04"):
                 try:
-                    return identify_streaming_entries_from_zip(raw_bytes, limit=MAX_COOKIES)
+                    entries = identify_streaming_entries_from_zip(raw_bytes, limit=MAX_COOKIES)
                 except Exception:
                     return []
-            return identify_streaming_entries(raw_bytes.decode("utf-8", errors="replace"), limit=MAX_COOKIES)
+            else:
+                entries = identify_streaming_entries(raw_bytes.decode("utf-8", errors="replace"), limit=MAX_COOKIES)
+            if entries:
+                found_files.append((chat_title, fname or "file", len(entries)))
+            return entries
+
         if msg.raw_text:
-            return identify_streaming_entries(msg.raw_text, limit=MAX_COOKIES)
+            txt = msg.raw_text
+            if ("@" in txt and ":" in txt) or "NetflixId" in txt or "TRUE/" in txt or '"domain"' in txt:
+                entries = identify_streaming_entries(txt, limit=MAX_COOKIES)
+                if entries:
+                    found_files.append((chat_title, "text_post", len(entries)))
+                return entries
         return []
 
-    tasks = []
-    async for dialog in client.iter_dialogs():
-        if not (dialog.is_group or dialog.is_channel):
-            continue
+    for dialog in dialogs:
         chats_scanned += 1
+        chat_title = dialog.name or str(dialog.id)
         min_id = _HUNT_LAST_IDS.get(dialog.id, 0)
         newest_id = min_id
-        async for msg in client.iter_messages(dialog.entity, limit=per_chat_limit, min_id=min_id):
-            if msg.id > newest_id:
-                newest_id = msg.id
-            if msg.document or msg.raw_text:
-                tasks.append(_extract_from_msg(msg))
+        chat_tasks = []
+
+        try:
+            async for msg in client.iter_messages(dialog.entity, limit=per_chat_limit, min_id=min_id):
+                if msg.id > newest_id:
+                    newest_id = msg.id
+                if msg.document or msg.raw_text:
+                    chat_tasks.append(_extract_from_msg(msg, chat_title))
+        except Exception:
+            continue
+
         if newest_id > min_id:
             _HUNT_LAST_IDS[dialog.id] = newest_id
 
-    if tasks:
-        batches = await asyncio.gather(*tasks, return_exceptions=True)
-        for batch in batches:
-            if isinstance(batch, list):
-                collected.extend(batch)
+        if chat_tasks:
+            batches = await asyncio.gather(*chat_tasks, return_exceptions=True)
+            chat_entries = []
+            for batch in batches:
+                if isinstance(batch, list):
+                    chat_entries.extend(batch)
+            if chat_entries:
+                a, w, s, ne, _ = await asyncio.to_thread(pool.add_validated, chat_entries[:MAX_COOKIES])
+                total_added += a
+                total_wasted += w
+                total_skipped += s
+                total_net_err += ne
 
-    if collected:
-        added, wasted, skipped, net_err, total = pool.add_validated(collected[:MAX_COOKIES])
-    else:
-        added, wasted, skipped, net_err, total = 0, 0, 0, 0, pool.count()
+        _report(chat_title)
 
-    return chats_scanned, msgs_checked, added, wasted, skipped, net_err, total
+    return chats_scanned, msgs_checked, total_added, total_wasted, total_skipped, total_net_err, pool.count(), found_files
 
 
 def _run_hunt_async(bot, pool, chat_id, status_msg_id, per_chat_limit=30):
     import asyncio
 
+    def _progress(text):
+        bot.edit_message(chat_id, status_msg_id, text)
+
     with _HUNT_LOCK:
         try:
             fut = asyncio.run_coroutine_threadsafe(
-                _hunt_all_chats_coro(_USERBOT_CLIENT, pool, per_chat_limit=per_chat_limit),
+                _hunt_all_chats_coro(_USERBOT_CLIENT, pool, per_chat_limit=per_chat_limit, progress_cb=_progress),
                 _USERBOT_LOOP,
             )
-            chats, msgs, added, wasted, skipped, net_err, total = fut.result(timeout=180)
+            chats, msgs, added, wasted, skipped, net_err, total, found_files = fut.result()
         except Exception as exc:
             bot.edit_message(chat_id, status_msg_id, f"Hunt failed: {exc} (Auto-deletes in 10s)")
             bot.schedule_delete(chat_id, status_msg_id, STATUS_TTL_SECONDS)
             return
 
     bot.delete_message(chat_id, status_msg_id)
+    rows = [
+        ("Chats Scanned", chats),
+        ("Msgs Checked", msgs),
+        ("Files/Posts Found", len(found_files)),
+        ("Added Valid", added),
+        ("Wasted", wasted),
+        ("Dup/Used Skipped", skipped),
+        ("Pool Total", total),
+    ]
+    for chat_title, fname, cnt in found_files[:15]:
+        rows.append((chat_title[:24], f"{fname} ({cnt})"))
+    if len(found_files) > 15:
+        rows.append(("More Files", f"+{len(found_files) - 15} more"))
+
     _send_rich_table(
         bot,
         chat_id,
         "⚡ ʜᴜɴᴛ ᴄᴏᴍᴘʟᴇᴛᴇ",
         "ɢʀᴏᴜᴘs & ᴄʜᴀɴɴᴇʟs sᴄᴀɴɴᴇᴅ",
-        [
-            ("Chats Scanned", chats),
-            ("Files/Msgs Checked", msgs),
-            ("Added Valid", added),
-            ("Wasted", wasted),
-            ("Dup/Used Skipped", skipped),
-            ("Pool Total", total),
-        ],
-        "⚠️ Auto-deletes in 10s.",
-        ttl=STATUS_TTL_SECONDS,
+        rows,
+        "⚠️ Auto-deletes in 10 minutes.",
+        ttl=RESULT_TTL_SECONDS,
     )
 
 
@@ -2014,9 +2075,9 @@ def _start_userbot_listener(bot, pool):
                             _hunt_all_chats_coro(client, pool, per_chat_limit=20),
                             loop,
                         )
-                        chats, msgs, added, wasted, skipped, net_err, total = fut.result(timeout=180)
+                        chats, msgs, added, wasted, skipped, net_err, total, found_files = fut.result(timeout=300)
                         print(
-                            f"[24/7 Hunt] chats={chats} checked={msgs} added={added} wasted={wasted} pool={total}",
+                            f"[24/7 Hunt] chats={chats} files={len(found_files)} added={added} wasted={wasted} pool={total}",
                             flush=True,
                         )
                     except Exception as exc:
