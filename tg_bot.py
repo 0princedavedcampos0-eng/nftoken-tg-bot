@@ -1,4 +1,5 @@
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import html
 import io
@@ -1574,6 +1575,29 @@ def handle_message(bot, pool, message):
         bot.schedule_delete(chat_id, msg_out["message_id"], STATUS_TTL_SECONDS)
         return
 
+    if cmd in ("/hunt", "/get_all_files", "/getallfiles", "/getfiles"):
+        bot.delete_message(chat_id, msg_id)
+        if not is_admin:
+            err_msg = bot.send_message(chat_id, "Admin only. Allowed: /generate, /generated, /tv, /refill, /pool. (Auto-deletes in 10s)")
+            bot.schedule_delete(chat_id, err_msg["message_id"], STATUS_TTL_SECONDS)
+            return
+        if _USERBOT_CLIENT is None or _USERBOT_LOOP is None:
+            err_msg = bot.send_message(chat_id, "Userbot not connected. Set TG_API_ID, TG_API_HASH, TG_SESSION_STRING. (Auto-deletes in 10s)")
+            bot.schedule_delete(chat_id, err_msg["message_id"], STATUS_TTL_SECONDS)
+            return
+        parts = text.split()
+        try:
+            limit = max(5, min(200, int(parts[1]))) if len(parts) > 1 else 30
+        except ValueError:
+            limit = 30
+        status_msg = bot.send_message(chat_id, f"Hunting all joined groups & channels (last {limit} msgs/chat)...")
+        threading.Thread(
+            target=_run_hunt_async,
+            args=(bot, pool, chat_id, status_msg["message_id"], limit),
+            daemon=True,
+        ).start()
+        return
+
     if cmd == "/recheck":
         bot.delete_message(chat_id, msg_id)
         if not is_admin:
@@ -1850,6 +1874,106 @@ def _daily_recheck_worker(pool):
                 )
 
 
+_USERBOT_CLIENT = None
+_USERBOT_LOOP = None
+_HUNT_LAST_IDS = {}
+_HUNT_LOCK = threading.Lock()
+HUNT_INTERVAL_SECONDS = 1800
+
+
+async def _hunt_all_chats_coro(client, pool, per_chat_limit=30):
+    import asyncio
+
+    sem = asyncio.Semaphore(8)
+    chats_scanned = 0
+    msgs_checked = 0
+    collected = []
+
+    async def _extract_from_msg(msg):
+        nonlocal msgs_checked
+        msgs_checked += 1
+        if msg.document:
+            size = getattr(msg.document, "size", 0) or 0
+            if size > MAX_UPLOAD_BYTES:
+                return []
+            async with sem:
+                raw_bytes = await msg.download_media(file=bytes)
+            if not raw_bytes:
+                return []
+            fname = (msg.file.name or "").lower() if msg.file else ""
+            if fname.endswith(".zip") or raw_bytes.startswith(b"PK\x03\x04"):
+                try:
+                    return identify_streaming_entries_from_zip(raw_bytes, limit=MAX_COOKIES)
+                except Exception:
+                    return []
+            return identify_streaming_entries(raw_bytes.decode("utf-8", errors="replace"), limit=MAX_COOKIES)
+        if msg.raw_text:
+            return identify_streaming_entries(msg.raw_text, limit=MAX_COOKIES)
+        return []
+
+    tasks = []
+    async for dialog in client.iter_dialogs():
+        if not (dialog.is_group or dialog.is_channel):
+            continue
+        chats_scanned += 1
+        min_id = _HUNT_LAST_IDS.get(dialog.id, 0)
+        newest_id = min_id
+        async for msg in client.iter_messages(dialog.entity, limit=per_chat_limit, min_id=min_id):
+            if msg.id > newest_id:
+                newest_id = msg.id
+            if msg.document or msg.raw_text:
+                tasks.append(_extract_from_msg(msg))
+        if newest_id > min_id:
+            _HUNT_LAST_IDS[dialog.id] = newest_id
+
+    if tasks:
+        batches = await asyncio.gather(*tasks, return_exceptions=True)
+        for batch in batches:
+            if isinstance(batch, list):
+                collected.extend(batch)
+
+    if collected:
+        added, wasted, skipped, net_err, total = pool.add_validated(collected[:MAX_COOKIES])
+    else:
+        added, wasted, skipped, net_err, total = 0, 0, 0, 0, pool.count()
+
+    return chats_scanned, msgs_checked, added, wasted, skipped, net_err, total
+
+
+def _run_hunt_async(bot, pool, chat_id, status_msg_id, per_chat_limit=30):
+    import asyncio
+
+    with _HUNT_LOCK:
+        try:
+            fut = asyncio.run_coroutine_threadsafe(
+                _hunt_all_chats_coro(_USERBOT_CLIENT, pool, per_chat_limit=per_chat_limit),
+                _USERBOT_LOOP,
+            )
+            chats, msgs, added, wasted, skipped, net_err, total = fut.result(timeout=180)
+        except Exception as exc:
+            bot.edit_message(chat_id, status_msg_id, f"Hunt failed: {exc} (Auto-deletes in 10s)")
+            bot.schedule_delete(chat_id, status_msg_id, STATUS_TTL_SECONDS)
+            return
+
+    bot.delete_message(chat_id, status_msg_id)
+    _send_rich_table(
+        bot,
+        chat_id,
+        "⚡ ʜᴜɴᴛ ᴄᴏᴍᴘʟᴇᴛᴇ",
+        "ɢʀᴏᴜᴘs & ᴄʜᴀɴɴᴇʟs sᴄᴀɴɴᴇᴅ",
+        [
+            ("Chats Scanned", chats),
+            ("Files/Msgs Checked", msgs),
+            ("Added Valid", added),
+            ("Wasted", wasted),
+            ("Dup/Used Skipped", skipped),
+            ("Pool Total", total),
+        ],
+        "⚠️ Auto-deletes in 10s.",
+        ttl=STATUS_TTL_SECONDS,
+    )
+
+
 def _start_userbot_listener(bot, pool):
     if not (TG_API_ID and TG_API_HASH and TG_SESSION_STRING):
         return
@@ -1859,9 +1983,32 @@ def _start_userbot_listener(bot, pool):
         from telethon import TelegramClient, events
         from telethon.sessions import StringSession
 
+        global _USERBOT_CLIENT, _USERBOT_LOOP
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         client = TelegramClient(StringSession(TG_SESSION_STRING), int(TG_API_ID), TG_API_HASH, loop=loop)
+        _USERBOT_CLIENT = client
+        _USERBOT_LOOP = loop
+
+        def _periodic_hunt():
+            time.sleep(15)
+            while True:
+                with _HUNT_LOCK:
+                    try:
+                        fut = asyncio.run_coroutine_threadsafe(
+                            _hunt_all_chats_coro(client, pool, per_chat_limit=20),
+                            loop,
+                        )
+                        chats, msgs, added, wasted, skipped, net_err, total = fut.result(timeout=180)
+                        print(
+                            f"[24/7 Hunt] chats={chats} checked={msgs} added={added} wasted={wasted} pool={total}",
+                            flush=True,
+                        )
+                    except Exception as exc:
+                        print(f"[24/7 Hunt] error: {exc}", flush=True)
+                time.sleep(HUNT_INTERVAL_SECONDS)
+
+        threading.Thread(target=_periodic_hunt, daemon=True).start()
 
         @client.on(events.NewMessage())
         async def on_new_message(event):
@@ -1932,6 +2079,7 @@ def main():
             {"command": "ai", "description": "Natural-language filter & commands"},
             {"command": "clear", "description": "Clear a service group or all"},
             {"command": "recheck", "description": "Validate all stored Netflix cookies"},
+            {"command": "hunt", "description": "Get all files & hunt groups/channels"},
             {"command": "menu", "description": "Show control buttons & help"},
             {"command": "help", "description": "Show all commands"},
         ]
