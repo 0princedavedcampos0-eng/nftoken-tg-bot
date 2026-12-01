@@ -1783,6 +1783,7 @@ def main():
             "setMyCommands",
             data={
                 "commands": json.dumps([
+                    {"command": "start", "description": "Open control menu & group buttons"},
                     {"command": "generate", "description": "Get NFTOKEN or account from pool"},
                     {"command": "generated", "description": "View generated & wasted accounts"},
                     {"command": "tv", "description": "Link 6-digit Netflix TV code"},
@@ -1792,6 +1793,7 @@ def main():
                     {"command": "clear", "description": "Clear a service group or all"},
                     {"command": "recheck", "description": "Validate all stored Netflix cookies"},
                     {"command": "menu", "description": "Show control buttons & help"},
+                    {"command": "help", "description": "Show all commands"},
                 ])
             },
         )
