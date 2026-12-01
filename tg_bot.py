@@ -980,7 +980,12 @@ def _send_inline_account_card(bot, chat_id, url, expires, info, service="Netflix
         return
 
     tz_label, valid_text = _format_expiry_for_country(expires, info)
-    rows = (list(info.items()) if info else []) + [(f"Valid Till ({tz_label})", valid_text)]
+    clean_info = [
+        (k, v) for k, v in (info or {}).items()
+        if str(k).lower() not in ("cookie", "cookies")
+        and not re.search(r"(https?://|t\.me/|\.eth\b|brave\s+browser|discord\.gg/)", str(v), re.IGNORECASE)
+    ]
+    rows = clean_info + [(f"Valid Till ({tz_label})", valid_text)]
     _send_rich_table(
         bot,
         chat_id,

@@ -416,9 +416,11 @@ ACCOUNT_INFO_FIELDS = {
     "profiles": "Profiles",
 }
 _INFO_LINE_RE = re.compile(r"^[^\w]*([A-Za-z][A-Za-z0-9 _/-]{1,32}?)\s*[:=]\s*(.+?)\s*$")
-_SKIP_INFO_KEYS = {"http", "https", "ftp", "login url", "expires", "cookie"} | {
-    k.lower() for k in COOKIE_KEYS
-}
+_SKIP_INFO_KEYS = {
+    "http", "https", "ftp", "login url", "expires", "cookie", "cookies",
+    "website", "channel", "discord", "telegram", "credit", "credits", "join", "note",
+} | {k.lower() for k in COOKIE_KEYS}
+_SPAM_VALUE_RE = re.compile(r"(https?://|t\.me/|\.eth\b|use\s+brave|brave\s+browser|discord\.gg/)", re.IGNORECASE)
 
 
 def _parse_account_info_line(line):
@@ -433,7 +435,12 @@ def _parse_account_info_line(line):
 
     key_raw, value = match.group(1).strip(), match.group(2).strip()
     key_lower = key_raw.lower()
-    if key_lower in _SKIP_INFO_KEYS or value.startswith("//") or not value:
+    if (
+        key_lower in _SKIP_INFO_KEYS
+        or value.startswith("//")
+        or not value
+        or _SPAM_VALUE_RE.search(value)
+    ):
         return None
 
     canonical = ACCOUNT_INFO_FIELDS.get(key_lower, key_raw)
