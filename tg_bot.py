@@ -1636,6 +1636,16 @@ def handle_message(bot, pool, message):
 
 
 def _daily_recheck_worker(pool):
+    # Run an immediate cleanup pass on startup if the pool hasn't been checked in the last hour.
+    if pool.count() > 0 and (time.time() - pool.last_recheck()) >= 3600:
+        res = pool.recheck_all()
+        if res is not None:
+            valid, wasted, errors, remaining = res
+            print(
+                f"[Startup Recheck] valid={valid} wasted={wasted} net_err={errors} remaining={remaining}",
+                flush=True,
+            )
+
     while True:
         last = pool.last_recheck()
         elapsed = time.time() - last if last else RECHECK_INTERVAL_SECONDS
