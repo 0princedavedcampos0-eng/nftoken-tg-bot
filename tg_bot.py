@@ -988,6 +988,18 @@ def _login_keyboard(url):
 
 
 REFILL_CHATS = set()
+LAST_RESULT_MSGS = {}  # chat_id -> [message_id, ...]
+LAST_MENU_MSG = {}     # chat_id -> message_id
+
+
+def _clear_last_results(bot, chat_id):
+    for mid in LAST_RESULT_MSGS.pop(chat_id, []):
+        bot.delete_message(chat_id, mid)
+
+
+def _record_result_msg(chat_id, msg):
+    if isinstance(msg, dict) and msg.get("message_id"):
+        LAST_RESULT_MSGS.setdefault(chat_id, []).append(msg["message_id"])
 
 
 def _menu_keyboard(chat_id, pool=None):
@@ -1040,7 +1052,7 @@ def _send_inline_account_card(bot, chat_id, url, expires, info, service="Netflix
                 ],
             ]
         }
-        _send_rich_table(
+        result_msg = _send_rich_table(
             bot,
             chat_id,
             title,
@@ -1051,6 +1063,7 @@ def _send_inline_account_card(bot, chat_id, url, expires, info, service="Netflix
             ttl=RESULT_TTL_SECONDS,
             copy_block=copy_block,
         )
+        _record_result_msg(chat_id, result_msg)
         return
 
     tz_label, valid_text = _format_expiry_for_country(expires, info)
@@ -1060,7 +1073,7 @@ def _send_inline_account_card(bot, chat_id, url, expires, info, service="Netflix
         and not re.search(r"(https?://|t\.me/|\.eth\b|brave\s+browser|discord\.gg/)", str(v), re.IGNORECASE)
     ]
     rows = clean_info + [(f"Valid Till ({tz_label})", valid_text)]
-    _send_rich_table(
+    result_msg = _send_rich_table(
         bot,
         chat_id,
         "🎉 ʜᴇʀᴇ ɪs ʏᴏᴜʀ ɴᴇᴛғʟɪx ᴀᴄᴄᴏᴜɴᴛ!",
@@ -1070,6 +1083,7 @@ def _send_inline_account_card(bot, chat_id, url, expires, info, service="Netflix
         reply_markup=_login_keyboard(url),
         ttl=RESULT_TTL_SECONDS,
     )
+    _record_result_msg(chat_id, result_msg)
 
 
 def _send_generated_results(bot, chat_id, status_msg_id, results, wasted, remaining):
@@ -1089,6 +1103,7 @@ def _send_generated_results(bot, chat_id, status_msg_id, results, wasted, remain
     )
     bot.schedule_delete(chat_id, status_msg_id, STATUS_TTL_SECONDS)
 
+    _clear_last_results(bot, chat_id)
     if len(results) <= INLINE_LIMIT:
         for item in results:
             url, expires, info = item[0], item[1], item[2]
@@ -1103,6 +1118,7 @@ def _send_generated_results(bot, chat_id, status_msg_id, results, wasted, remain
             (output_text + "\n").encode("utf-8"),
             caption=f"{len(results)} token(s) | pool: {remaining}\nWarning: this file auto-deletes in 10 minutes.",
         )
+        _record_result_msg(chat_id, result_msg)
         bot.schedule_delete(chat_id, result_msg["message_id"], RESULT_TTL_SECONDS)
 
 
@@ -1214,6 +1230,7 @@ def _run_tv_login_async(bot, pool, chat_id, status_msg_id, clean_code):
             f"TV auto-login failed ({exc}). Use TV LOGIN button below. (Auto-deletes in 10s)",
         )
     bot.schedule_delete(chat_id, status_msg_id, STATUS_TTL_SECONDS)
+    _clear_last_results(bot, chat_id)
     _send_inline_account_card(bot, chat_id, build_nftoken_link(token), expires, info)
 
 
@@ -1339,9 +1356,13 @@ def handle_message(bot, pool, message):
 
     if cmd in ("/start", "/help", "/menu"):
         bot.delete_message(chat_id, msg_id)
+        prev_menu = LAST_MENU_MSG.pop(chat_id, None)
+        if prev_menu:
+            bot.delete_message(chat_id, prev_menu)
         rows = [
             ("Pool Total", f"{pool.count()} (24h recheck)"),
             ("/generate [svc] [n]", "Get NFTOKEN or account"),
+            ("/generated", "View generated & wasted accounts"),
             ("/tv <code>", "Link 6-digit Netflix TV code"),
             ("/ai <query>", "Natural-language filter & commands"),
             ("/refill [on|off]", "Store text, .txt, .json, .zip, photo"),
@@ -1349,7 +1370,7 @@ def handle_message(bot, pool, message):
             ("/clear <service|all>", "Remove a service group or all"),
             ("/recheck", "Validate Netflix cookies now"),
         ]
-        _send_rich_table(
+        menu_msg = _send_rich_table(
             bot,
             chat_id,
             "🤖 ʙᴏᴛ ᴍᴇɴᴜ & ᴄᴏᴍᴍᴀɴᴅs",
@@ -1359,6 +1380,8 @@ def handle_message(bot, pool, message):
             reply_markup=_menu_keyboard(chat_id, pool),
             ttl=RESULT_TTL_SECONDS,
         )
+        if isinstance(menu_msg, dict) and menu_msg.get("message_id"):
+            LAST_MENU_MSG[chat_id] = menu_msg["message_id"]
         return
 
     if cmd == "/tv" or (not doc and re.fullmatch(r"\d{6,8}", re.sub(r"[\s\-]+", "", text))):
@@ -1695,6 +1718,7 @@ def handle_message(bot, pool, message):
     )
     bot.schedule_delete(chat_id, status_msg["message_id"], STATUS_TTL_SECONDS)
 
+    _clear_last_results(bot, chat_id)
     if len(results) <= INLINE_LIMIT:
         for item in results:
             url, expires, info = item[0], item[1], item[2]
@@ -1709,6 +1733,7 @@ def handle_message(bot, pool, message):
             (output_text + "\n").encode("utf-8"),
             caption=f"{len(results)} token(s) | {failed} failed\nWarning: this file auto-deletes in 10 minutes.",
         )
+        _record_result_msg(chat_id, result_msg)
         bot.schedule_delete(chat_id, result_msg["message_id"], RESULT_TTL_SECONDS)
 
 
