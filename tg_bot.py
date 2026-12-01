@@ -29,7 +29,8 @@ from nftoken import (
 TOKEN_FILE = "bot_token.txt"
 POOL_FILE = os.environ.get("POOL_FILE", "cookie_pool.json")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash-lite").strip()
+GEMINI_FALLBACK_MODELS = ("gemini-3.1-flash-lite", "gemini-flash-latest", "gemini-3-flash-preview")
 # Add Telegram numeric user IDs here (e.g. {123456789}) to restrict access, or leave empty to allow all.
 ALLOWED_USER_IDS = set()
 INLINE_LIMIT = 5
@@ -918,22 +919,36 @@ def _gemini_generate_json(parts):
     if not GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY is not set.")
 
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
-    )
     payload = {
         "contents": [{"parts": parts}],
         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
     }
-    resp = requests.post(url, json=payload, timeout=30)
-    resp.raise_for_status()
-    data = resp.json()
-    text = (
-        (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [{}])[0].get("text")
-        or "{}"
-    )
-    return json.loads(text)
+    models_to_try = list(dict.fromkeys([GEMINI_MODEL, *GEMINI_FALLBACK_MODELS]))
+    last_err = None
+    for model_name in models_to_try:
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model_name}:generateContent?key={GEMINI_API_KEY}"
+        )
+        try:
+            resp = requests.post(url, json=payload, timeout=12)
+        except requests.RequestException as exc:
+            last_err = exc
+            continue
+        if resp.status_code in (404, 429, 503):
+            last_err = requests.HTTPError(f"{resp.status_code} for {model_name}", response=resp)
+            continue
+        resp.raise_for_status()
+        data = resp.json()
+        text = (
+            (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [{}])[0].get("text")
+            or "{}"
+        )
+        return json.loads(text)
+
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError("No Gemini model responded.")
 
 
 def ask_gemini_intent(user_text, pool_count):
