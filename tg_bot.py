@@ -874,7 +874,6 @@ def _send_inline_account_card(bot, chat_id, url, expires, info, service="Netflix
         lines.append("<blockquote>⚠️ Auto-deletes in 10 minutes.</blockquote>")
         kb = {
             "inline_keyboard": [
-                [{"text": f"OPEN {service.upper()}", "url": url}],
                 [
                     {"text": "Generate Another", "callback_data": "generate:1"},
                     {"text": "Pool Status", "callback_data": "pool"},
