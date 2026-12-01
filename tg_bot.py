@@ -255,13 +255,17 @@ class CookiePool:
         target = service_name.strip().lower()
         removed = 0
         with self._lock:
-            keys_to_remove = [
-                k for k, v in self._cookies.items()
-                if (v.get("service") or "Netflix").lower() == target
-            ]
-            for k in keys_to_remove:
-                self._cookies.pop(k, None)
-                removed += 1
+            if target == "all":
+                removed = len(self._cookies)
+                self._cookies.clear()
+            else:
+                keys_to_remove = [
+                    k for k, v in self._cookies.items()
+                    if (v.get("service") or "Netflix").lower() == target
+                ]
+                for k in keys_to_remove:
+                    self._cookies.pop(k, None)
+                    removed += 1
             if removed:
                 self._save_locked()
             total = len(self._cookies)
@@ -1079,7 +1083,7 @@ def ask_gemini_intent(user_text, pool_count, service_counts=None):
         '- "count": integer 1..50 (default 1)\n'
         '- "filters": object of optional filters like {"Service":"ExpressVPN","Country":"DE","Plan":"Premium","Quality":"UHD"}\n'
         '- "source_service": string (for "reclassify", the existing group name to move from)\n'
-        '- "target_service": string (for "reclassify" or "clear", the target group name)\n'
+        '- "target_service": string (for "reclassify" or "clear", the target group name or "all")\n'
         '- "tv_code": string of 6-8 digits if action is "tv"\n'
         '- "reply": short 1-sentence answer if action is "reply"\n'
         f"User message: {user_text}"
@@ -1272,7 +1276,7 @@ def handle_message(bot, pool, message):
             ("/ai <query>", "Natural-language filter & commands"),
             ("/refill [on|off]", "Store text, .txt, .json, .zip, photo"),
             ("/pool", "Show stored counts by service"),
-            ("/clear <service>", "Remove a service group"),
+            ("/clear <service|all>", "Remove a service group or all"),
             ("/recheck", "Validate Netflix cookies now"),
         ]
         _send_rich_table(
@@ -1383,17 +1387,20 @@ def handle_message(bot, pool, message):
         )
         return
 
-    if cmd == "/clear":
+    if cmd in ("/clear", "/clear_all", "/clearall"):
         bot.delete_message(chat_id, msg_id)
-        target_svc = text.split(None, 1)[1].strip() if len(text.split()) > 1 else ""
+        if cmd in ("/clear_all", "/clearall"):
+            target_svc = "all"
+        else:
+            target_svc = text.split(None, 1)[1].strip() if len(text.split()) > 1 else ""
         if not target_svc:
-            err_msg = bot.send_message(chat_id, "Usage: /clear <service> (e.g. /clear PayPal). (Auto-deletes in 10s)")
+            err_msg = bot.send_message(chat_id, "Usage: /clear <service|all> (e.g. /clear PayPal or /clear all). (Auto-deletes in 10s)")
             bot.schedule_delete(chat_id, err_msg["message_id"], STATUS_TTL_SECONDS)
             return
         removed, remaining = pool.clear_service(target_svc)
         msg_out = bot.send_message(
             chat_id,
-            f"Cleared {removed} {target_svc} entry/entries. Pool: {remaining}. (Auto-deletes in 10s)",
+            f"Cleared {removed} ({target_svc}) entry/entries. Pool: {remaining}. (Auto-deletes in 10s)",
             reply_markup=_menu_keyboard(chat_id, pool),
         )
         bot.schedule_delete(chat_id, msg_out["message_id"], STATUS_TTL_SECONDS)
@@ -1687,6 +1694,7 @@ def main():
                     {"command": "ai", "description": "Natural-language filter & commands"},
                     {"command": "refill", "description": "Toggle refill mode to store accounts"},
                     {"command": "pool", "description": "Show stored count by service"},
+                    {"command": "clear", "description": "Clear a service group or all"},
                     {"command": "recheck", "description": "Validate all stored Netflix cookies"},
                     {"command": "menu", "description": "Show control buttons & help"},
                 ])
