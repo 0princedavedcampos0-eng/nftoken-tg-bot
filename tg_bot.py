@@ -39,8 +39,8 @@ STATUS_TTL_SECONDS = 10
 RESULT_TTL_SECONDS = 600
 RECHECK_INTERVAL_SECONDS = 24 * 60 * 60
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
-# Temporary cycling mode: rotate valid cookies to the back of the pool instead of retiring them.
-CYCLE_USED_COOKIES = True
+# Strict one-time use: generated accounts are wasted/retired from the pool and logged.
+CYCLE_USED_COOKIES = False
 
 
 def get_bot_token():
@@ -71,6 +71,7 @@ class CookiePool:
         self._lock = threading.Lock()
         self._cookies = {}  # netflix_id -> {"added_at": int, "last_checked": int}
         self._used = set()  # sha256 hashes of cookies whose nftoken was already generated
+        self._generated = []  # history of generated accounts
         self._recheck_running = False
         self._last_recheck = 0
         self._load()
@@ -91,9 +92,13 @@ class CookiePool:
                 used = data.get("used", [])
                 if isinstance(used, list):
                     self._used = set(used)
+                gen = data.get("generated", [])
+                if isinstance(gen, list):
+                    self._generated = gen
         except Exception:
             self._cookies = {}
             self._used = set()
+            self._generated = []
 
     def _save_locked(self):
         tmp_path = f"{self.path}.tmp"
@@ -101,10 +106,26 @@ class CookiePool:
             "last_recheck": self._last_recheck,
             "cookies": self._cookies,
             "used": list(self._used),
+            "generated": self._generated[-500:],
         }
         with open(tmp_path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh)
         os.replace(tmp_path, self.path)
+
+    def _record_generated_locked(self, svc, cid, info, url=""):
+        label = (info or {}).get("Email") or (info or {}).get("Name") or (cid[:24] + "..." if len(cid) > 24 else cid)
+        self._generated.append({
+            "service": svc,
+            "account": str(label),
+            "plan": str((info or {}).get("Plan") or (info or {}).get("Quality") or ""),
+            "country": str((info or {}).get("Country") or ""),
+            "url": url,
+            "generated_at": int(time.time()),
+        })
+
+    def get_generated(self, limit=20):
+        with self._lock:
+            return len(self._generated), list(reversed(self._generated[-limit:]))
 
     def count(self):
         with self._lock:
@@ -282,11 +303,13 @@ class CookiePool:
                 info = entry_data.get("info") or {}
                 try:
                     token, expires = fetch_nftoken(cid, session=session)
+                    link = build_nftoken_link(token)
                     with self._lock:
                         if CYCLE_USED_COOKIES:
                             self._cookies[cid] = entry_data
                         else:
                             self._used.add(self._hash_cookie(cid))
+                        self._record_generated_locked("Netflix", cid, info, url=link)
                         self._save_locked()
                     return cid, token, expires, info
                 except ValueError:
@@ -358,19 +381,22 @@ class CookiePool:
                             self._cookies[skey] = entry_data
                         else:
                             self._used.add(self._hash_cookie(skey))
+                        self._record_generated_locked(svc, cid, info, url=svc_url)
                         self._save_locked()
                     results.append((svc_url, None, info, svc, cookies_map))
                     continue
 
                 try:
                     token, expires = fetch_nftoken(cid, session=session)
+                    link = build_nftoken_link(token)
                     with self._lock:
                         if CYCLE_USED_COOKIES:
                             self._cookies[skey] = entry_data
                         else:
                             self._used.add(self._hash_cookie(skey))
+                        self._record_generated_locked("Netflix", cid, info, url=link)
                         self._save_locked()
-                    results.append((build_nftoken_link(token), expires, info, "Netflix", cookies_map))
+                    results.append((link, expires, info, "Netflix", cookies_map))
                 except ValueError:
                     wasted += 1
                 except requests.RequestException:
@@ -907,9 +933,10 @@ def _menu_keyboard(chat_id, pool=None):
         rows.append([{"text": "Generate", "callback_data": "generate:1"}])
     rows.append([
         {"text": "Pool Status", "callback_data": "pool"},
-        {"text": refill_label, "callback_data": "refill:toggle"},
+        {"text": "Generated", "callback_data": "generated"},
     ])
     rows.append([
+        {"text": refill_label, "callback_data": "refill:toggle"},
         {"text": "Recheck Now", "callback_data": "recheck"},
     ])
     return {"inline_keyboard": rows}
@@ -1170,6 +1197,27 @@ def handle_callback(bot, pool, callback):
             "Send your 6-digit TV code (e.g. 123456) to link a valid pool cookie. (Auto-deletes in 10s)",
         )
         bot.schedule_delete(chat_id, msg_out["message_id"], STATUS_TTL_SECONDS)
+    elif data == "generated":
+        bot.answer_callback(cb_id)
+        total_gen, recent = pool.get_generated(limit=20)
+        rows = []
+        for idx, item in enumerate(recent, start=1):
+            ts = datetime.fromtimestamp(item.get("generated_at", 0), tz=timezone.utc).strftime("%m-%d %H:%M")
+            meta = " ".join(x for x in (item.get("country"), item.get("plan")) if x)
+            detail = f"{item.get('account', '')}" + (f" ({meta})" if meta else "") + f" [{ts} UTC]"
+            rows.append((f"#{idx} {item.get('service', 'Netflix')}", detail))
+        if not rows:
+            rows = [("History", "No accounts generated yet.")]
+        _send_rich_table(
+            bot,
+            chat_id,
+            f"📜 ɢᴇɴᴇʀᴀᴛᴇᴅ ᴀᴄᴄᴏᴜɴᴛs ({total_gen})",
+            "ʀᴇᴄᴇɴᴛʟʏ ɢᴇɴᴇʀᴀᴛᴇᴅ & ᴡᴀsᴛᴇᴅ",
+            rows,
+            "All generated accounts are retired from pool.\n⚠️ Auto-deletes in 10 minutes.",
+            reply_markup=_menu_keyboard(chat_id, pool),
+            ttl=RESULT_TTL_SECONDS,
+        )
     elif data == "pool":
         bot.answer_callback(cb_id)
         state = "ON" if chat_id in REFILL_CHATS else "OFF"
@@ -1287,6 +1335,29 @@ def handle_message(bot, pool, message):
         status_msg = bot.send_message(chat_id, f"Checking pool for {count} {label} entry/entries...")
         results, wasted, remaining = pool.pop_valid(count, filters=filters)
         _send_generated_results(bot, chat_id, status_msg["message_id"], results, wasted, remaining)
+        return
+
+    if cmd in ("/generated", "/history"):
+        bot.delete_message(chat_id, msg_id)
+        total_gen, recent = pool.get_generated(limit=20)
+        rows = []
+        for idx, item in enumerate(recent, start=1):
+            ts = datetime.fromtimestamp(item.get("generated_at", 0), tz=timezone.utc).strftime("%m-%d %H:%M")
+            meta = " ".join(x for x in (item.get("country"), item.get("plan")) if x)
+            detail = f"{item.get('account', '')}" + (f" ({meta})" if meta else "") + f" [{ts} UTC]"
+            rows.append((f"#{idx} {item.get('service', 'Netflix')}", detail))
+        if not rows:
+            rows = [("History", "No accounts generated yet.")]
+        _send_rich_table(
+            bot,
+            chat_id,
+            f"📜 ɢᴇɴᴇʀᴀᴛᴇᴅ ᴀᴄᴄᴏᴜɴᴛs ({total_gen})",
+            "ʀᴇᴄᴇɴᴛʟʏ ɢᴇɴᴇʀᴀᴛᴇᴅ & ᴡᴀsᴛᴇᴅ",
+            rows,
+            "All generated accounts are retired from pool.\n⚠️ Auto-deletes in 10 minutes.",
+            reply_markup=_menu_keyboard(chat_id, pool),
+            ttl=RESULT_TTL_SECONDS,
+        )
         return
 
     if cmd in ("/pool", "/status"):
@@ -1596,6 +1667,7 @@ def main():
             data={
                 "commands": json.dumps([
                     {"command": "generate", "description": "Get NFTOKEN or account from pool"},
+                    {"command": "generated", "description": "View generated & wasted accounts"},
                     {"command": "tv", "description": "Link 6-digit Netflix TV code"},
                     {"command": "ai", "description": "Natural-language filter & commands"},
                     {"command": "refill", "description": "Toggle refill mode to store accounts"},
