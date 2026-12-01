@@ -765,22 +765,71 @@ def format_account_card_caption():
     )
 
 
-def format_account_card_table_html(expires, info):
-    rows = list(info.items()) if info else []
-    tz_label, valid_text = _format_expiry_for_country(expires, info)
-    rows.append((f"Valid Till ({tz_label})", valid_text))
+def _build_html_table(title, subtitle, rows, footer, copy_block=None):
     tr_rows = [
         "<tr><th>ɪɴғᴏ</th><th>ᴅᴇᴛᴀɪʟs</th></tr>",
-        "<tr><td colspan=\"2\">✅ ɴᴇᴛғʟɪx ʜɪᴛ</td></tr>",
+        f"<tr><td colspan=\"2\">{html.escape(subtitle)}</td></tr>",
     ]
     for k, v in rows:
         tr_rows.append(f"<tr><td>{html.escape(str(k))}</td><td>{html.escape(str(v))}</td></tr>")
 
-    return (
-        "<b>🎉 ʜᴇʀᴇ ɪs ʏᴏᴜʀ ɴᴇᴛғʟɪx ᴀᴄᴄᴏᴜɴᴛ!</b>\n\n"
-        f"<table>{''.join(tr_rows)}</table>\n\n"
-        "<blockquote>ᴄʟɪᴄᴋ ᴛʜᴇ ʙᴜᴛᴛᴏɴs ʙᴇʟᴏᴡ ᴛᴏ ɢᴇᴛ ʏᴏᴜʀ ʟᴏɢɪɴ ʟɪɴᴋs.\n"
-        "⚠️ Auto-deletes in 10 minutes.</blockquote>"
+    parts = [f"<b>{html.escape(title)}</b>", "", f"<table>{''.join(tr_rows)}</table>"]
+    if copy_block:
+        parts.append("")
+        parts.append(f"<pre>{html.escape(copy_block[:3000])}</pre>")
+    if footer:
+        parts.append("")
+        parts.append(f"<blockquote>{html.escape(footer)}</blockquote>")
+    return "\n".join(parts)
+
+
+def _build_pipe_table(title, subtitle, rows, footer, copy_block=None):
+    lines = [
+        f"<b>{html.escape(title)}</b>",
+        "",
+        "<b>ɪɴғᴏ | ᴅᴇᴛᴀɪʟs</b>",
+        f"<b>{html.escape(subtitle)}</b>",
+    ]
+    for k, v in rows:
+        lines.append(f"<code>{html.escape(str(k))}</code> | {html.escape(str(v))}")
+    if copy_block:
+        lines.append("")
+        lines.append(f"<pre>{html.escape(copy_block[:3000])}</pre>")
+    if footer:
+        lines.append("")
+        lines.append(f"<blockquote>{html.escape(footer)}</blockquote>")
+    return "\n".join(lines)
+
+
+def _send_rich_table(bot, chat_id, title, subtitle, rows, footer, reply_markup=None, ttl=STATUS_TTL_SECONDS, copy_block=None):
+    try:
+        msg = bot.send_message(
+            chat_id,
+            _build_html_table(title, subtitle, rows, footer, copy_block=copy_block),
+            reply_markup=reply_markup,
+            parse_mode="HTML",
+        )
+    except requests.HTTPError:
+        msg = bot.send_message(
+            chat_id,
+            _build_pipe_table(title, subtitle, rows, footer, copy_block=copy_block),
+            reply_markup=reply_markup,
+            parse_mode="HTML",
+        )
+    if ttl:
+        bot.schedule_delete(chat_id, msg["message_id"], ttl)
+    return msg
+
+
+def format_account_card_table_html(expires, info):
+    rows = list(info.items()) if info else []
+    tz_label, valid_text = _format_expiry_for_country(expires, info)
+    rows.append((f"Valid Till ({tz_label})", valid_text))
+    return _build_html_table(
+        "🎉 ʜᴇʀᴇ ɪs ʏᴏᴜʀ ɴᴇᴛғʟɪx ᴀᴄᴄᴏᴜɴᴛ!",
+        "✅ ɴᴇᴛғʟɪx ʜɪᴛ",
+        rows,
+        "ᴄʟɪᴄᴋ ᴛʜᴇ ʙᴜᴛᴛᴏɴs ʙᴇʟᴏᴡ ᴛᴏ ɢᴇᴛ ʏᴏᴜʀ ʟᴏɢɪɴ ʟɪɴᴋs.\n⚠️ Auto-deletes in 10 minutes.",
     )
 
 
@@ -788,20 +837,12 @@ def format_account_card_html(url, expires, info):
     rows = list(info.items()) if info else []
     tz_label, valid_text = _format_expiry_for_country(expires, info)
     rows.append((f"Valid Till ({tz_label})", valid_text))
-    lines = [
-        "<b>🎉 ʜᴇʀᴇ ɪs ʏᴏᴜʀ ɴᴇᴛғʟɪx ᴀᴄᴄᴏᴜɴᴛ!</b>",
-        "",
-        "<b>ɪɴғᴏ | ᴅᴇᴛᴀɪʟs</b>",
-        "<b>✅ ɴᴇᴛғʟɪx ʜɪᴛ</b>",
-    ]
-    for k, v in rows:
-        lines.append(f"<code>{html.escape(str(k))}</code> | {html.escape(str(v))}")
-    lines.append("")
-    lines.append(
-        "<blockquote>ᴄʟɪᴄᴋ ᴛʜᴇ ʙᴜᴛᴛᴏɴs ʙᴇʟᴏᴡ ᴛᴏ ɢᴇᴛ ʏᴏᴜʀ ʟᴏɢɪɴ ʟɪɴᴋs.\n"
-        "⚠️ Auto-deletes in 10 minutes.</blockquote>"
+    return _build_pipe_table(
+        "🎉 ʜᴇʀᴇ ɪs ʏᴏᴜʀ ɴᴇᴛғʟɪx ᴀᴄᴄᴏᴜɴᴛ!",
+        "✅ ɴᴇᴛғʟɪx ʜɪᴛ",
+        rows,
+        "ᴄʟɪᴄᴋ ᴛʜᴇ ʙᴜᴛᴛᴏɴs ʙᴇʟᴏᴡ ᴛᴏ ɢᴇᴛ ʏᴏᴜʀ ʟᴏɢɪɴ ʟɪɴᴋs.\n⚠️ Auto-deletes in 10 minutes.",
     )
-    return "\n".join(lines)
 
 
 def _login_keyboard(url):
@@ -859,46 +900,46 @@ def _send_inline_account_card(bot, chat_id, url, expires, info, service="Netflix
             rows.append(("Email", cmap["Email"]))
             rows.append(("Password", cmap["Password"]))
             copy_block = f"{cmap['Email']}:{cmap['Password']}"
-            title = f"🎉 {service.upper()} ACCOUNT READY"
+            title = f"🎉 ʜᴇʀᴇ ɪs ʏᴏᴜʀ {service.upper()} ᴀᴄᴄᴏᴜɴᴛ!"
         else:
             copy_block = "; ".join(f"{k}={v}" for k, v in cmap.items())
-            title = f"🎉 {service.upper()} COOKIE READY"
+            title = f"🎉 ʜᴇʀᴇ ɪs ʏᴏᴜʀ {service.upper()} ᴄᴏᴏᴋɪᴇ!"
         if info:
             rows.extend(info.items())
 
-        lines = [f"<b>{html.escape(title)}</b>", ""]
-        for k, v in rows:
-            lines.append(f"<code>{html.escape(str(k))}</code> | {html.escape(str(v))}")
-        lines.append("")
-        lines.append(f"<pre>{html.escape(copy_block[:3000])}</pre>")
-        lines.append("<blockquote>⚠️ Auto-deletes in 10 minutes.</blockquote>")
         kb = {
             "inline_keyboard": [
                 [
-                    {"text": "Generate Another", "callback_data": "generate:1"},
+                    {"text": "Generate Another", "callback_data": f"generate:1:{service}"},
                     {"text": "Pool Status", "callback_data": "pool"},
                 ],
             ]
         }
-        result_msg = bot.send_message(chat_id, "\n".join(lines), reply_markup=kb, parse_mode="HTML")
-        bot.schedule_delete(chat_id, result_msg["message_id"], RESULT_TTL_SECONDS)
+        _send_rich_table(
+            bot,
+            chat_id,
+            title,
+            f"✅ {service.upper()} ʜɪᴛ",
+            rows,
+            "⚠️ Auto-deletes in 10 minutes.",
+            reply_markup=kb,
+            ttl=RESULT_TTL_SECONDS,
+            copy_block=copy_block,
+        )
         return
 
-    try:
-        result_msg = bot.send_message(
-            chat_id,
-            format_account_card_table_html(expires, info),
-            reply_markup=_login_keyboard(url),
-            parse_mode="HTML",
-        )
-    except requests.HTTPError:
-        result_msg = bot.send_message(
-            chat_id,
-            format_account_card_html(url, expires, info),
-            reply_markup=_login_keyboard(url),
-            parse_mode="HTML",
-        )
-    bot.schedule_delete(chat_id, result_msg["message_id"], RESULT_TTL_SECONDS)
+    tz_label, valid_text = _format_expiry_for_country(expires, info)
+    rows = (list(info.items()) if info else []) + [(f"Valid Till ({tz_label})", valid_text)]
+    _send_rich_table(
+        bot,
+        chat_id,
+        "🎉 ʜᴇʀᴇ ɪs ʏᴏᴜʀ ɴᴇᴛғʟɪx ᴀᴄᴄᴏᴜɴᴛ!",
+        "✅ ɴᴇᴛғʟɪx ʜɪᴛ",
+        rows,
+        "ᴄʟɪᴄᴋ ᴛʜᴇ ʙᴜᴛᴛᴏɴs ʙᴇʟᴏᴡ ᴛᴏ ɢᴇᴛ ʏᴏᴜʀ ʟᴏɢɪɴ ʟɪɴᴋs.\n⚠️ Auto-deletes in 10 minutes.",
+        reply_markup=_login_keyboard(url),
+        ttl=RESULT_TTL_SECONDS,
+    )
 
 
 def _send_generated_results(bot, chat_id, status_msg_id, results, wasted, remaining):
@@ -1108,13 +1149,19 @@ def handle_callback(bot, pool, callback):
     elif data == "pool":
         bot.answer_callback(cb_id)
         state = "ON" if chat_id in REFILL_CHATS else "OFF"
-        svc_lines = "\n".join(f"• {k}: {v}" for k, v in sorted(pool.service_counts().items(), key=lambda x: (-x[1], x[0]))) or "• empty"
-        status_msg = bot.send_message(
+        rows = [("Total", pool.count()), ("Refill Mode", state)]
+        for k, v in sorted(pool.service_counts().items(), key=lambda x: (-x[1], x[0])):
+            rows.append((k, v))
+        _send_rich_table(
+            bot,
             chat_id,
-            f"Pool ({pool.count()} total) | Refill: {state}\n{svc_lines}\n(Auto-deletes in 10s)",
+            "📦 ᴘᴏᴏʟ sᴛᴀᴛᴜs",
+            "ᴀᴄᴄᴏᴜɴᴛ ɢʀᴏᴜᴘs",
+            rows,
+            "Click a group below to generate.\n⚠️ Auto-deletes in 10s.",
             reply_markup=_menu_keyboard(chat_id, pool),
+            ttl=STATUS_TTL_SECONDS,
         )
-        bot.schedule_delete(chat_id, status_msg["message_id"], STATUS_TTL_SECONDS)
     elif data == "recheck":
         bot.answer_callback(cb_id, "Starting recheck...")
         status_msg = bot.send_message(chat_id, f"Rechecking {pool.count()} cookie(s)...")
@@ -1141,21 +1188,26 @@ def handle_message(bot, pool, message):
 
     if cmd in ("/start", "/help", "/menu"):
         bot.delete_message(chat_id, msg_id)
-        help_msg = bot.send_message(
+        rows = [
+            ("Pool Total", f"{pool.count()} (24h recheck)"),
+            ("/generate [svc] [n]", "Get NFTOKEN or account"),
+            ("/tv <code>", "Link 6-digit Netflix TV code"),
+            ("/ai <query>", "Natural-language filter & commands"),
+            ("/refill [on|off]", "Store text, .txt, .json, .zip, photo"),
+            ("/pool", "Show stored counts by service"),
+            ("/clear <service>", "Remove a service group"),
+            ("/recheck", "Validate Netflix cookies now"),
+        ]
+        _send_rich_table(
+            bot,
             chat_id,
-            (
-                f"Pool: {pool.count()} entry/entries | Rechecks every 24h\n"
-                "/generate [service] [n] - get NFTOKEN or account from group\n"
-                "/tv <code> - link 6-digit Netflix TV code\n"
-                "/ai <query> - filter pool or run commands with AI\n"
-                "/refill [on|off] - store cookies/accounts (text, .txt, .json, .zip, photo)\n"
-                "/pool - show stored counts by service\n"
-                "/recheck - validate all stored Netflix cookies now\n"
-                "Warning: inputs delete immediately, status in 10s, results in 10m."
-            ),
+            "🤖 ʙᴏᴛ ᴍᴇɴᴜ & ᴄᴏᴍᴍᴀɴᴅs",
+            "ᴀᴠᴀɪʟᴀʙʟᴇ ᴄᴏᴍᴍᴀɴᴅs",
+            rows,
+            "Inputs delete immediately, status in 10s, results in 10m.",
             reply_markup=_menu_keyboard(chat_id, pool),
+            ttl=RESULT_TTL_SECONDS,
         )
-        bot.schedule_delete(chat_id, help_msg["message_id"], RESULT_TTL_SECONDS)
         return
 
     if cmd == "/tv" or (not doc and re.fullmatch(r"\d{6,8}", re.sub(r"[\s\-]+", "", text))):
@@ -1216,13 +1268,19 @@ def handle_message(bot, pool, message):
     if cmd in ("/pool", "/status"):
         bot.delete_message(chat_id, msg_id)
         state = "ON" if chat_id in REFILL_CHATS else "OFF"
-        svc_lines = "\n".join(f"• {k}: {v}" for k, v in sorted(pool.service_counts().items(), key=lambda x: (-x[1], x[0]))) or "• empty"
-        msg_out = bot.send_message(
+        rows = [("Total", pool.count()), ("Refill Mode", state)]
+        for k, v in sorted(pool.service_counts().items(), key=lambda x: (-x[1], x[0])):
+            rows.append((k, v))
+        _send_rich_table(
+            bot,
             chat_id,
-            f"Pool ({pool.count()} total) | Refill: {state}\n{svc_lines}\n(Auto-deletes in 10s)",
+            "📦 ᴘᴏᴏʟ sᴛᴀᴛᴜs",
+            "ᴀᴄᴄᴏᴜɴᴛ ɢʀᴏᴜᴘs",
+            rows,
+            "Click a group below to generate.\n⚠️ Auto-deletes in 10s.",
             reply_markup=_menu_keyboard(chat_id, pool),
+            ttl=STATUS_TTL_SECONDS,
         )
-        bot.schedule_delete(chat_id, msg_out["message_id"], STATUS_TTL_SECONDS)
         return
 
     if cmd == "/clear":
