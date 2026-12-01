@@ -861,6 +861,7 @@ def identify_streaming_entries(text, limit=MAX_COOKIES, source_name=""):
                 _match_cookie(domain, name, value)
 
     current_info = {}
+    saw_cookie_since_info = False
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -884,6 +885,7 @@ def identify_streaming_entries(text, limit=MAX_COOKIES, source_name=""):
         if ns:
             dom, cname, cval = ns
             _match_cookie(dom, cname, cval, current_info)
+            saw_cookie_since_info = True
             continue
 
         for key in _ALL_STREAMING_KEYS:
@@ -893,6 +895,7 @@ def identify_streaming_entries(text, limit=MAX_COOKIES, source_name=""):
                 prov = _identify_provider(key=key)
                 if prov:
                     add_service_cookie(prov["service"], prov["url"], prov["primary"], key, match.group(1), current_info)
+                    saw_cookie_since_info = True
 
     for svc, bucket in grouped.items():
         if len(entries) >= limit:
