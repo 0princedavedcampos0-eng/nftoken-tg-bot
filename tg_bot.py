@@ -224,6 +224,10 @@ class CookiePool:
                             added += 1
                     continue
 
+                if svc == "Netflix" and _is_billing_expired(info):
+                    wasted += 1
+                    continue
+
                 try:
                     fetch_nftoken(cid, session=session)
                     with self._lock:
@@ -294,10 +298,12 @@ class CookiePool:
 
     def pop_valid_cookie(self):
         with requests.Session() as session:
+            with self._lock:
+                max_checks = len(self._cookies)
             checked = 0
-            while True:
+            while checked < max_checks:
                 with self._lock:
-                    if not self._cookies or checked >= len(self._cookies):
+                    if not self._cookies:
                         return None
                     cid = next(iter(self._cookies))
                     entry_data = self._cookies.pop(cid)
@@ -305,6 +311,12 @@ class CookiePool:
 
                 checked += 1
                 info = entry_data.get("info") or {}
+                if _is_billing_expired(info):
+                    continue
+                if _is_billing_expired(info):
+                    wasted += 1
+                    continue
+
                 try:
                     token, expires = fetch_nftoken(cid, session=session)
                     link = build_nftoken_link(token)
@@ -357,10 +369,12 @@ class CookiePool:
         results = []
         wasted = 0
         with requests.Session() as session:
+            with self._lock:
+                max_checks = len(self._cookies)
             checked = 0
-            while len(results) < count:
+            while len(results) < count and checked < max_checks:
                 with self._lock:
-                    if not self._cookies or checked >= len(self._cookies):
+                    if not self._cookies:
                         break
                     skey = None
                     for candidate_key, candidate_data in self._cookies.items():
@@ -388,6 +402,10 @@ class CookiePool:
                         self._record_generated_locked(svc, cid, info, url=svc_url)
                         self._save_locked()
                     results.append((svc_url, None, info, svc, cookies_map))
+                    continue
+
+                if _is_billing_expired(info):
+                    wasted += 1
                     continue
 
                 try:
@@ -437,6 +455,11 @@ class CookiePool:
                             if skey in self._cookies:
                                 self._cookies[skey]["last_checked"] = now
                         valid += 1
+                        continue
+                    if _is_billing_expired(entry.get("info")):
+                        with self._lock:
+                            self._cookies.pop(skey, None)
+                        wasted += 1
                         continue
                     try:
                         fetch_nftoken(cid, session=session)
@@ -682,6 +705,53 @@ def _resolve_country_tz(info):
         return tz, now_abbr
     except Exception:
         return timezone(timedelta(hours=offset_hours)), abbr
+
+
+def _parse_billing_date(raw_val):
+    val = str(raw_val or "").strip()
+    if not val or val.lower() in ("none", "n/a", "unknown", "na", "-"):
+        return None
+    # Strip trailing time/timezone text if ISO date starts the string.
+    iso_head = re.match(r"^(\d{4}[-/]\d{1,2}[-/]\d{1,2})\b", val)
+    if iso_head:
+        val_try = iso_head.group(1).replace("/", "-")
+        try:
+            return datetime.strptime(val_try, "%Y-%m-%d").date()
+        except ValueError:
+            pass
+    for fmt in (
+        "%Y-%m-%d",
+        "%Y/%m/%d",
+        "%d-%m-%Y",
+        "%d/%m/%Y",
+        "%d.%m.%Y",
+        "%b %d, %Y",
+        "%B %d, %Y",
+        "%d %b %Y",
+        "%d %B %Y",
+    ):
+        try:
+            return datetime.strptime(val, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _is_billing_expired(info):
+    if not info:
+        return False
+    raw = (
+        info.get("Next Billing")
+        or info.get("Next Payment")
+        or info.get("Billing")
+        or ""
+    )
+    billing_date = _parse_billing_date(raw)
+    if billing_date is None:
+        return False
+    tz, _ = _resolve_country_tz(info)
+    today = datetime.now(tz).date()
+    return billing_date <= today
 
 
 def _format_expiry_for_country(expires, info=None):

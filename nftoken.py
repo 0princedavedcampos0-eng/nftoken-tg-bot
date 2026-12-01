@@ -385,12 +385,21 @@ def parse_netscape_cookie_line(line):
 
 
 def _decode_cookie_value(value):
-    if isinstance(value, str) and "%" in value:
-        try:
-            return urllib.parse.unquote(value)
-        except Exception:
-            return value
-    return value
+    if not isinstance(value, str):
+        return value
+    decoded = value.strip().strip('"').strip("'")
+    for _ in range(2):
+        if "%" in decoded:
+            try:
+                nxt = urllib.parse.unquote(decoded)
+                if nxt == decoded:
+                    break
+                decoded = nxt
+            except Exception:
+                break
+        else:
+            break
+    return decoded
 
 
 def _is_valid_netflix_id(value):
@@ -504,6 +513,15 @@ def extract_cookie_entries(text, limit=MAX_COOKIES):
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
+            if saw_cookie_since_info:
+                current_info = {}
+                saw_cookie_since_info = False
+            continue
+
+        if re.fullmatch(r"[-=_*]{3,}", line):
+            if saw_cookie_since_info:
+                current_info = {}
+                saw_cookie_since_info = False
             continue
 
         info_pair = _parse_account_info_line(line)
@@ -846,6 +864,15 @@ def identify_streaming_entries(text, limit=MAX_COOKIES, source_name=""):
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
+            if saw_cookie_since_info:
+                current_info = {}
+                saw_cookie_since_info = False
+            continue
+
+        if re.fullmatch(r"[-=_*]{3,}", line):
+            if saw_cookie_since_info:
+                current_info = {}
+                saw_cookie_since_info = False
             continue
 
         info_pair = _parse_account_info_line(line)
