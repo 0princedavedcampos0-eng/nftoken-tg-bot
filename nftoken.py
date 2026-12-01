@@ -72,6 +72,97 @@ REQUIRED_COOKIE = "NetflixId"
 MAX_COOKIES = 10000
 MAX_ZIP_ENTRY_BYTES = 10 * 1024 * 1024
 MAX_ZIP_TOTAL_BYTES = 100 * 1024 * 1024
+
+STREAMING_PROVIDERS = [
+    {
+        "service": "Netflix",
+        "domains": ("netflix.com",),
+        "keys": ("NetflixId", "SecureNetflixId"),
+        "primary": "NetflixId",
+        "url": "https://www.netflix.com",
+    },
+    {
+        "service": "Spotify",
+        "domains": ("spotify.com",),
+        "keys": ("sp_dc", "sp_key"),
+        "primary": "sp_dc",
+        "url": "https://open.spotify.com",
+    },
+    {
+        "service": "Disney+",
+        "domains": ("disneyplus.com", "bamgrid.com"),
+        "keys": ("s_ecid", "dssott", "access_token"),
+        "primary": "s_ecid",
+        "url": "https://www.disneyplus.com",
+    },
+    {
+        "service": "Prime Video",
+        "domains": ("primevideo.com", "amazon.com"),
+        "keys": ("at-main", "sess-at-main", "x-main", "ubid-main"),
+        "primary": "at-main",
+        "url": "https://www.primevideo.com",
+    },
+    {
+        "service": "Crunchyroll",
+        "domains": ("crunchyroll.com",),
+        "keys": ("etp_rt", "session_id", "c_userid"),
+        "primary": "etp_rt",
+        "url": "https://www.crunchyroll.com",
+    },
+    {
+        "service": "Hulu",
+        "domains": ("hulu.com",),
+        "keys": ("_hulu_session", "hulu_session", "auth_token"),
+        "primary": "_hulu_session",
+        "url": "https://www.hulu.com",
+    },
+    {
+        "service": "Max",
+        "domains": ("max.com", "hbomax.com"),
+        "keys": ("st", "session", "token"),
+        "primary": "st",
+        "url": "https://play.max.com",
+    },
+    {
+        "service": "Apple TV+",
+        "domains": ("tv.apple.com", "apple.com"),
+        "keys": ("myacinfo", "itspod", "mz_at0"),
+        "primary": "myacinfo",
+        "url": "https://tv.apple.com",
+    },
+    {
+        "service": "Paramount+",
+        "domains": ("paramountplus.com",),
+        "keys": ("CBS_COM", "authToken", "AT_SESSION"),
+        "primary": "CBS_COM",
+        "url": "https://www.paramountplus.com",
+    },
+    {
+        "service": "Peacock",
+        "domains": ("peacocktv.com",),
+        "keys": ("skyott", "session_id"),
+        "primary": "skyott",
+        "url": "https://www.peacocktv.com",
+    },
+    {
+        "service": "YouTube",
+        "domains": ("youtube.com",),
+        "keys": ("SAPISID", "__Secure-3PSID", "HSID", "SSID"),
+        "primary": "__Secure-3PSID",
+        "url": "https://www.youtube.com",
+    },
+    {
+        "service": "Twitch",
+        "domains": ("twitch.tv",),
+        "keys": ("auth-token", "twilight-user"),
+        "primary": "auth-token",
+        "url": "https://www.twitch.tv",
+    },
+]
+
+_ALL_STREAMING_KEYS = tuple(
+    dict.fromkeys(k for p in STREAMING_PROVIDERS for k in p["keys"])
+)
 SKIP_ZIP_DIRS = ("__macosx/", ".git/", "node_modules/")
 SKIP_ZIP_EXTS = (
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg",
@@ -359,6 +450,202 @@ def _should_skip_zip_entry(info):
     if name_lower.endswith(SKIP_ZIP_EXTS):
         return True
     return False
+
+
+def _identify_provider(domain="", key=""):
+    d_lower = (domain or "").lower()
+    if d_lower:
+        for provider in STREAMING_PROVIDERS:
+            if any(dom in d_lower for dom in provider["domains"]):
+                return provider
+    if key:
+        for provider in STREAMING_PROVIDERS:
+            if key in provider["keys"]:
+                return provider
+    return None
+
+
+def _parse_any_netscape_line(line):
+    stripped = line.strip()
+    parts = stripped.split("\t")
+    if len(parts) >= 7:
+        return parts[0], parts[5], _decode_cookie_value(parts[6])
+
+    key_pattern = "|".join(re.escape(k) for k in sorted(_ALL_STREAMING_KEYS, key=len, reverse=True))
+    match = re.search(rf"^([^\s]+?)(?:TRUE|FALSE)\S*?(?:TRUE|FALSE)\d+({key_pattern})(\S+)", stripped)
+    if match:
+        return match.group(1), match.group(2), _decode_cookie_value(match.group(3))
+
+    return None
+
+
+def identify_streaming_entries(text, limit=MAX_COOKIES):
+    # Extract Netflix entries first via existing parser, then detect other streaming providers.
+    entries = []
+    seen_keys = set()
+
+    for nf_entry in extract_cookie_entries(text, limit=limit):
+        cid = nf_entry["cookie"]
+        uid = f"Netflix:{cid}"
+        if uid not in seen_keys:
+            seen_keys.add(uid)
+            entries.append(
+                {
+                    "service": "Netflix",
+                    "cookie": cid,
+                    "cookies": {"NetflixId": cid},
+                    "info": nf_entry.get("info") or {},
+                    "url": "https://www.netflix.com",
+                }
+            )
+
+    grouped = {}  # service_name -> {"cookies": {}, "info": {}, "url": str, "primary": str}
+
+    def add_service_cookie(provider, name, value, info=None):
+        if not provider or provider["service"] == "Netflix":
+            return
+        if not isinstance(value, str):
+            return
+        val = _decode_cookie_value(value).strip()
+        if len(val) < 8 or val == "...":
+            return
+        svc = provider["service"]
+        bucket = grouped.setdefault(
+            svc,
+            {"cookies": {}, "info": {}, "url": provider["url"], "primary_key": provider["primary"]},
+        )
+        bucket["cookies"][name] = val
+        if info:
+            for ik, iv in info.items():
+                bucket["info"].setdefault(ik, iv)
+
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        data = None
+
+    if isinstance(data, list):
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            value = item.get("value")
+            domain = item.get("domain", "")
+            if name and isinstance(value, str):
+                prov = _identify_provider(domain=domain, key=name)
+                if prov and name in prov["keys"]:
+                    add_service_cookie(prov, name, value)
+    elif isinstance(data, dict) and isinstance(data.get("cookies"), list):
+        for item in data["cookies"]:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            value = item.get("value")
+            domain = item.get("domain", "")
+            if name and isinstance(value, str):
+                prov = _identify_provider(domain=domain, key=name)
+                if prov and name in prov["keys"]:
+                    add_service_cookie(prov, name, value)
+
+    current_info = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+
+        info_pair = _parse_account_info_line(line)
+        if info_pair:
+            current_info[info_pair[0]] = info_pair[1]
+            continue
+
+        ns = _parse_any_netscape_line(line)
+        if ns:
+            dom, cname, cval = ns
+            prov = _identify_provider(domain=dom, key=cname)
+            if prov and cname in prov["keys"]:
+                add_service_cookie(prov, cname, cval, current_info)
+            continue
+
+        for key in _ALL_STREAMING_KEYS:
+            if key in COOKIE_KEYS:
+                continue
+            for match in re.finditer(rf"(?<!\w){re.escape(key)}=([^;,\s]+)", line):
+                prov = _identify_provider(key=key)
+                if prov:
+                    add_service_cookie(prov, key, match.group(1), current_info)
+
+    for svc, bucket in grouped.items():
+        if len(entries) >= limit:
+            break
+        ck_map = bucket["cookies"]
+        primary_key = bucket["primary_key"]
+        primary_val = ck_map.get(primary_key) or next(iter(ck_map.values()))
+        uid = f"{svc}:{primary_val}"
+        if uid not in seen_keys:
+            seen_keys.add(uid)
+            entries.append(
+                {
+                    "service": svc,
+                    "cookie": primary_val,
+                    "cookies": ck_map,
+                    "info": bucket["info"] or current_info,
+                    "url": bucket["url"],
+                }
+            )
+
+    return entries[:limit]
+
+
+def identify_streaming_entries_from_zip(zip_source, limit=MAX_COOKIES, _depth=0):
+    if _depth > 2:
+        return []
+
+    found = []
+    seen = set()
+    total_read = 0
+    src = io.BytesIO(zip_source) if isinstance(zip_source, (bytes, bytearray)) else zip_source
+
+    with zipfile.ZipFile(src, "r") as zf:
+        for info in zf.infolist():
+            if len(found) >= limit or total_read >= MAX_ZIP_TOTAL_BYTES:
+                break
+            if _should_skip_zip_entry(info):
+                continue
+            try:
+                raw_bytes = zf.read(info)
+            except Exception:
+                continue
+
+            total_read += len(raw_bytes)
+            if info.filename.lower().endswith(".zip") or raw_bytes.startswith(b"PK\x03\x04"):
+                try:
+                    for entry in identify_streaming_entries_from_zip(
+                        raw_bytes, limit=limit - len(found), _depth=_depth + 1
+                    ):
+                        uid = f"{entry['service']}:{entry['cookie']}"
+                        if uid not in seen:
+                            seen.add(uid)
+                            found.append(entry)
+                except zipfile.BadZipFile:
+                    pass
+                continue
+
+            if b"\x00" in raw_bytes[:4096]:
+                continue
+
+            text = raw_bytes.decode("utf-8", errors="ignore")
+            if not any(k in text for k in _ALL_STREAMING_KEYS):
+                continue
+
+            for entry in identify_streaming_entries(text, limit=limit - len(found)):
+                uid = f"{entry['service']}:{entry['cookie']}"
+                if uid not in seen:
+                    seen.add(uid)
+                    found.append(entry)
+                    if len(found) >= limit:
+                        break
+
+    return found[:limit]
 
 
 def extract_cookie_entries_from_zip(zip_source, limit=MAX_COOKIES, _depth=0):

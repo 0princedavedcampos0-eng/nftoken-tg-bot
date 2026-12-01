@@ -22,6 +22,8 @@ from nftoken import (
     extract_cookie_entries_from_zip,
     fetch_nftoken,
     format_expiry,
+    identify_streaming_entries,
+    identify_streaming_entries_from_zip,
 )
 
 TOKEN_FILE = "bot_token.txt"
@@ -114,8 +116,25 @@ class CookiePool:
     @staticmethod
     def _normalize_entry(item):
         if isinstance(item, dict):
-            return item.get("cookie", ""), dict(item.get("info") or {})
-        return str(item), {}
+            svc = item.get("service") or "Netflix"
+            cid = item.get("cookie", "")
+            cookies_map = dict(item.get("cookies") or ({cid: cid} if cid else {}))
+            info = dict(item.get("info") or {})
+            url = item.get("url") or "https://www.netflix.com"
+            return svc, cid, cookies_map, info, url
+        return "Netflix", str(item), {"NetflixId": str(item)}, {}, "https://www.netflix.com"
+
+    @staticmethod
+    def _storage_key(svc, cid):
+        return cid if svc == "Netflix" else f"{svc}::{cid}"
+
+    def service_counts(self):
+        counts = {}
+        with self._lock:
+            for data in self._cookies.values():
+                svc = data.get("service") or "Netflix"
+                counts[svc] = counts.get(svc, 0) + 1
+        return counts
 
     def add_many(self, cookies):
         now = int(time.time())
@@ -123,12 +142,21 @@ class CookiePool:
         skipped = 0
         with self._lock:
             for item in cookies:
-                cid, info = self._normalize_entry(item)
-                is_used = (not CYCLE_USED_COOKIES) and (self._hash_cookie(cid) in self._used)
-                if not cid or cid in self._cookies or is_used:
+                svc, cid, cookies_map, info, url = self._normalize_entry(item)
+                skey = self._storage_key(svc, cid)
+                is_used = (not CYCLE_USED_COOKIES) and (self._hash_cookie(skey) in self._used)
+                if not cid or skey in self._cookies or is_used:
                     skipped += 1
                 else:
-                    self._cookies[cid] = {"added_at": now, "last_checked": 0, "info": info}
+                    self._cookies[skey] = {
+                        "service": svc,
+                        "cookie": cid,
+                        "cookies": cookies_map,
+                        "url": url,
+                        "added_at": now,
+                        "last_checked": 0,
+                        "info": info,
+                    }
                     added += 1
             if added:
                 self._save_locked()
@@ -143,26 +171,51 @@ class CookiePool:
         with self._lock:
             seen_batch = set()
             for item in cookies:
-                cid, info = self._normalize_entry(item)
-                is_used = (not CYCLE_USED_COOKIES) and (self._hash_cookie(cid) in self._used)
-                if not cid or cid in seen_batch or cid in self._cookies or is_used:
+                svc, cid, cookies_map, info, url = self._normalize_entry(item)
+                skey = self._storage_key(svc, cid)
+                is_used = (not CYCLE_USED_COOKIES) and (self._hash_cookie(skey) in self._used)
+                if not cid or skey in seen_batch or skey in self._cookies or is_used:
                     skipped += 1
                     continue
-                seen_batch.add(cid)
-                candidates.append((cid, info))
+                seen_batch.add(skey)
+                candidates.append((skey, svc, cid, cookies_map, info, url))
 
         added = 0
         wasted = 0
         net_err = 0
 
         with requests.Session() as session:
-            for cid, info in candidates:
+            for skey, svc, cid, cookies_map, info, url in candidates:
+                if svc != "Netflix":
+                    with self._lock:
+                        is_used = (not CYCLE_USED_COOKIES) and (self._hash_cookie(skey) in self._used)
+                        if skey not in self._cookies and not is_used:
+                            self._cookies[skey] = {
+                                "service": svc,
+                                "cookie": cid,
+                                "cookies": cookies_map,
+                                "url": url,
+                                "added_at": now,
+                                "last_checked": now,
+                                "info": info,
+                            }
+                            added += 1
+                    continue
+
                 try:
                     fetch_nftoken(cid, session=session)
                     with self._lock:
-                        is_used = (not CYCLE_USED_COOKIES) and (self._hash_cookie(cid) in self._used)
-                        if cid not in self._cookies and not is_used:
-                            self._cookies[cid] = {"added_at": now, "last_checked": now, "info": info}
+                        is_used = (not CYCLE_USED_COOKIES) and (self._hash_cookie(skey) in self._used)
+                        if skey not in self._cookies and not is_used:
+                            self._cookies[skey] = {
+                                "service": "Netflix",
+                                "cookie": cid,
+                                "cookies": cookies_map,
+                                "url": url,
+                                "added_at": now,
+                                "last_checked": now,
+                                "info": info,
+                            }
                             added += 1
                 except ValueError:
                     wasted += 1
@@ -207,10 +260,13 @@ class CookiePool:
                     return None
 
     @staticmethod
-    def _matches_filters(info, filters):
+    def _matches_filters(entry_data, filters):
         if not filters:
             return True
-        info_lower = {str(k).lower(): str(v).lower() for k, v in (info or {}).items()}
+        info = entry_data.get("info") or {}
+        svc = (entry_data.get("service") or "Netflix").lower()
+        info_lower = {str(k).lower(): str(v).lower() for k, v in info.items()}
+        info_lower["service"] = svc
         for fk, fv in filters.items():
             if not fv:
                 continue
@@ -229,7 +285,7 @@ class CookiePool:
             if not filters:
                 return len(self._cookies)
             return sum(
-                1 for data in self._cookies.values() if self._matches_filters(data.get("info"), filters)
+                1 for data in self._cookies.values() if self._matches_filters(data, filters)
             )
 
     def pop_valid(self, count=1, filters=None):
@@ -241,33 +297,47 @@ class CookiePool:
                 with self._lock:
                     if not self._cookies or checked >= len(self._cookies):
                         break
-                    cid = None
-                    for candidate_cid, candidate_data in self._cookies.items():
-                        if self._matches_filters(candidate_data.get("info"), filters):
-                            cid = candidate_cid
+                    skey = None
+                    for candidate_key, candidate_data in self._cookies.items():
+                        if self._matches_filters(candidate_data, filters):
+                            skey = candidate_key
                             break
-                    if cid is None:
+                    if skey is None:
                         break
-                    entry_data = self._cookies.pop(cid)
+                    entry_data = self._cookies.pop(skey)
                     self._save_locked()
 
                 checked += 1
+                svc = entry_data.get("service") or "Netflix"
+                cid = entry_data.get("cookie") or skey
+                cookies_map = entry_data.get("cookies") or {"NetflixId": cid}
                 info = entry_data.get("info") or {}
+                svc_url = entry_data.get("url") or "https://www.netflix.com"
+
+                if svc != "Netflix":
+                    with self._lock:
+                        if CYCLE_USED_COOKIES:
+                            self._cookies[skey] = entry_data
+                        else:
+                            self._used.add(self._hash_cookie(skey))
+                        self._save_locked()
+                    results.append((svc_url, None, info, svc, cookies_map))
+                    continue
+
                 try:
                     token, expires = fetch_nftoken(cid, session=session)
                     with self._lock:
                         if CYCLE_USED_COOKIES:
-                            self._cookies[cid] = entry_data
+                            self._cookies[skey] = entry_data
                         else:
-                            self._used.add(self._hash_cookie(cid))
+                            self._used.add(self._hash_cookie(skey))
                         self._save_locked()
-                    results.append((build_nftoken_link(token), expires, info))
+                    results.append((build_nftoken_link(token), expires, info, "Netflix", cookies_map))
                 except ValueError:
                     wasted += 1
                 except requests.RequestException:
-                    # Keep cookie if the request failed due to a transient network error.
                     with self._lock:
-                        self._cookies[cid] = entry_data
+                        self._cookies[skey] = entry_data
                         self._save_locked()
                     break
 
@@ -287,16 +357,28 @@ class CookiePool:
 
         try:
             with requests.Session() as session:
-                for cid in snapshot:
+                for skey in snapshot:
+                    with self._lock:
+                        entry = self._cookies.get(skey)
+                    if not entry:
+                        continue
+                    svc = entry.get("service") or "Netflix"
+                    cid = entry.get("cookie") or skey
+                    if svc != "Netflix":
+                        with self._lock:
+                            if skey in self._cookies:
+                                self._cookies[skey]["last_checked"] = now
+                        valid += 1
+                        continue
                     try:
                         fetch_nftoken(cid, session=session)
                         with self._lock:
-                            if cid in self._cookies:
-                                self._cookies[cid]["last_checked"] = now
+                            if skey in self._cookies:
+                                self._cookies[skey]["last_checked"] = now
                         valid += 1
                     except ValueError:
                         with self._lock:
-                            self._cookies.pop(cid, None)
+                            self._cookies.pop(skey, None)
                         wasted += 1
                     except requests.RequestException:
                         errors += 1
@@ -721,7 +803,29 @@ def _menu_keyboard(chat_id):
     }
 
 
-def _send_inline_account_card(bot, chat_id, url, expires, info):
+def _send_inline_account_card(bot, chat_id, url, expires, info, service="Netflix", cookies_map=None):
+    if service != "Netflix":
+        rows = [("Service", service)] + (list(info.items()) if info else [])
+        cookie_str = "; ".join(f"{k}={v}" for k, v in (cookies_map or {}).items())
+        lines = [f"<b>🎉 {html.escape(service.upper())} COOKIE READY</b>", ""]
+        for k, v in rows:
+            lines.append(f"<code>{html.escape(str(k))}</code> | {html.escape(str(v))}")
+        lines.append("")
+        lines.append(f"<pre>{html.escape(cookie_str[:3000])}</pre>")
+        lines.append("<blockquote>⚠️ Auto-deletes in 10 minutes.</blockquote>")
+        kb = {
+            "inline_keyboard": [
+                [{"text": f"OPEN {service.upper()}", "url": url}],
+                [
+                    {"text": "Generate Another", "callback_data": "generate:1"},
+                    {"text": "Pool Status", "callback_data": "pool"},
+                ],
+            ]
+        }
+        result_msg = bot.send_message(chat_id, "\n".join(lines), reply_markup=kb, parse_mode="HTML")
+        bot.schedule_delete(chat_id, result_msg["message_id"], RESULT_TTL_SECONDS)
+        return
+
     try:
         result_msg = bot.send_message(
             chat_id,
@@ -757,8 +861,11 @@ def _send_generated_results(bot, chat_id, status_msg_id, results, wasted, remain
     bot.schedule_delete(chat_id, status_msg_id, STATUS_TTL_SECONDS)
 
     if len(results) <= INLINE_LIMIT:
-        for url, expires, info in results:
-            _send_inline_account_card(bot, chat_id, url, expires, info)
+        for item in results:
+            url, expires, info = item[0], item[1], item[2]
+            svc = item[3] if len(item) > 3 else "Netflix"
+            cmap = item[4] if len(item) > 4 else None
+            _send_inline_account_card(bot, chat_id, url, expires, info, service=svc, cookies_map=cmap)
     else:
         output_text = format_results_text(results)
         result_msg = bot.send_document(
@@ -1017,9 +1124,10 @@ def handle_message(bot, pool, message):
     if cmd in ("/pool", "/status"):
         bot.delete_message(chat_id, msg_id)
         state = "ON" if chat_id in REFILL_CHATS else "OFF"
+        svc_summary = ", ".join(f"{k}: {v}" for k, v in pool.service_counts().items()) or "empty"
         msg_out = bot.send_message(
             chat_id,
-            f"Pool: {pool.count()} cookie(s) | Refill Mode: {state} (Auto-deletes in 10s)",
+            f"Pool: {pool.count()} ({svc_summary}) | Refill Mode: {state} (Auto-deletes in 10s)",
             reply_markup=_menu_keyboard(chat_id),
         )
         bot.schedule_delete(chat_id, msg_out["message_id"], STATUS_TTL_SECONDS)
@@ -1175,22 +1283,22 @@ def handle_message(bot, pool, message):
         filename = (doc.get("file_name") or "").lower()
         if filename.endswith(".zip") or raw_bytes.startswith(b"PK\x03\x04"):
             try:
-                cookies = extract_cookie_entries_from_zip(raw_bytes, limit=MAX_COOKIES)
+                cookies = identify_streaming_entries_from_zip(raw_bytes, limit=MAX_COOKIES)
             except Exception as exc:
                 err_msg = bot.send_message(chat_id, f"Failed to read zip: {exc} (Auto-deletes in 10s)")
                 bot.schedule_delete(chat_id, err_msg["message_id"], STATUS_TTL_SECONDS)
                 return
         else:
             raw_text = raw_bytes.decode("utf-8", errors="replace")
-            cookies = extract_cookie_entries(raw_text, limit=MAX_COOKIES)
+            cookies = identify_streaming_entries(raw_text, limit=MAX_COOKIES)
     elif text:
         bot.delete_message(chat_id, msg_id)
-        cookies = extract_cookie_entries(text, limit=MAX_COOKIES)
+        cookies = identify_streaming_entries(text, limit=MAX_COOKIES)
     else:
         return
 
     if not cookies:
-        err_msg = bot.send_message(chat_id, "No valid NetflixId cookie found. (Auto-deletes in 10s)")
+        err_msg = bot.send_message(chat_id, "No valid streaming cookie found. (Auto-deletes in 10s)")
         bot.schedule_delete(chat_id, err_msg["message_id"], STATUS_TTL_SECONDS)
         return
 
@@ -1220,8 +1328,11 @@ def handle_message(bot, pool, message):
     bot.schedule_delete(chat_id, status_msg["message_id"], STATUS_TTL_SECONDS)
 
     if len(results) <= INLINE_LIMIT:
-        for url, expires, info in results:
-            _send_inline_account_card(bot, chat_id, url, expires, info)
+        for item in results:
+            url, expires, info = item[0], item[1], item[2]
+            svc = item[3] if len(item) > 3 else "Netflix"
+            cmap = item[4] if len(item) > 4 else None
+            _send_inline_account_card(bot, chat_id, url, expires, info, service=svc, cookies_map=cmap)
     else:
         output_text = format_results_text(results)
         result_msg = bot.send_document(
