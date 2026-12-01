@@ -805,13 +805,25 @@ def _menu_keyboard(chat_id):
 
 def _send_inline_account_card(bot, chat_id, url, expires, info, service="Netflix", cookies_map=None):
     if service != "Netflix":
-        rows = [("Service", service)] + (list(info.items()) if info else [])
-        cookie_str = "; ".join(f"{k}={v}" for k, v in (cookies_map or {}).items())
-        lines = [f"<b>🎉 {html.escape(service.upper())} COOKIE READY</b>", ""]
+        cmap = cookies_map or {}
+        is_cred = "Email" in cmap and "Password" in cmap
+        rows = [("Service", service)]
+        if is_cred:
+            rows.append(("Email", cmap["Email"]))
+            rows.append(("Password", cmap["Password"]))
+            copy_block = f"{cmap['Email']}:{cmap['Password']}"
+            title = f"🎉 {service.upper()} ACCOUNT READY"
+        else:
+            copy_block = "; ".join(f"{k}={v}" for k, v in cmap.items())
+            title = f"🎉 {service.upper()} COOKIE READY"
+        if info:
+            rows.extend(info.items())
+
+        lines = [f"<b>{html.escape(title)}</b>", ""]
         for k, v in rows:
             lines.append(f"<code>{html.escape(str(k))}</code> | {html.escape(str(v))}")
         lines.append("")
-        lines.append(f"<pre>{html.escape(cookie_str[:3000])}</pre>")
+        lines.append(f"<pre>{html.escape(copy_block[:3000])}</pre>")
         lines.append("<blockquote>⚠️ Auto-deletes in 10 minutes.</blockquote>")
         kb = {
             "inline_keyboard": [

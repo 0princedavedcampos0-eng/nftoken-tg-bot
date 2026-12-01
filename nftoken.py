@@ -163,6 +163,27 @@ STREAMING_PROVIDERS = [
 _ALL_STREAMING_KEYS = tuple(
     dict.fromkeys(k for p in STREAMING_PROVIDERS for k in p["keys"])
 )
+
+VPN_PROVIDERS = [
+    ("NordVPN", ("nordvpn", "nordaccount"), "https://my.nordaccount.com"),
+    ("ExpressVPN", ("expressvpn",), "https://www.expressvpn.com/sign-in"),
+    ("Surfshark", ("surfshark",), "https://my.surfshark.com"),
+    ("ProtonVPN", ("protonvpn", "proton vpn"), "https://account.protonvpn.com"),
+    ("CyberGhost", ("cyberghost",), "https://account.cyberghostvpn.com"),
+    ("Mullvad", ("mullvad",), "https://mullvad.net/account"),
+    ("Windscribe", ("windscribe",), "https://windscribe.com/login"),
+    ("IPVanish", ("ipvanish",), "https://my.ipvanish.com"),
+    ("PIA", ("privateinternetaccess", "pia vpn", "piavpn"), "https://www.privateinternetaccess.com/account"),
+    ("TunnelBear", ("tunnelbear",), "https://www.tunnelbear.com/account"),
+    ("HMA", ("hidemyass", "hma vpn"), "https://my.hidemyass.com"),
+    ("VyprVPN", ("vyprvpn",), "https://www.vyprvpn.com/login"),
+    ("Hotspot Shield", ("hotspotshield", "hotspot shield"), "https://app.hotspotshield.com"),
+    ("AdGuard VPN", ("adguard vpn", "adguardvpn"), "https://adguard-vpn.com"),
+]
+
+_EMAIL_PASS_RE = re.compile(
+    r"^\s*([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})\s*[:|;]\s*([^\s|]+)(?:\s*[|]\s*(.+))?$"
+)
 SKIP_ZIP_DIRS = ("__macosx/", ".git/", "node_modules/")
 SKIP_ZIP_EXTS = (
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg",
@@ -479,7 +500,130 @@ def _parse_any_netscape_line(line):
     return None
 
 
-def identify_streaming_entries(text, limit=MAX_COOKIES):
+def _detect_vpn_provider(text, source_name=""):
+    haystack = f"{source_name}\n{text[:2000]}".lower()
+    for name, keywords, url in VPN_PROVIDERS:
+        if any(kw in haystack for kw in keywords):
+            return name, url
+    if "vpn" in haystack:
+        return "VPN", "https://www.google.com"
+    return None, None
+
+
+def identify_vpn_entries(text, limit=MAX_COOKIES, source_name=""):
+    entries = []
+    seen = set()
+    default_svc, default_url = _detect_vpn_provider(text, source_name=source_name)
+
+    def add_vpn(svc, url, cred_key, cred_map, info=None):
+        if not cred_key or cred_key in seen:
+            return
+        seen.add(cred_key)
+        entries.append(
+            {
+                "service": svc or default_svc or "VPN",
+                "kind": "account",
+                "cookie": cred_key,
+                "cookies": cred_map,
+                "info": dict(info) if info else {},
+                "url": url or default_url or "https://www.google.com",
+            }
+        )
+
+    current_svc = default_svc
+    current_url = default_url
+    current_info = {}
+    pending_email = None
+    pending_pass = None
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if pending_email and pending_pass:
+                add_vpn(
+                    current_svc,
+                    current_url,
+                    f"{pending_email}:{pending_pass}",
+                    {"Email": pending_email, "Password": pending_pass},
+                    current_info,
+                )
+                pending_email = None
+                pending_pass = None
+                current_info = {}
+            continue
+
+        line_svc, line_url = _detect_vpn_provider(line)
+        if line_svc:
+            current_svc = line_svc
+            current_url = line_url
+
+        ep_match = _EMAIL_PASS_RE.match(line)
+        if ep_match:
+            email, password, extra = ep_match.group(1), ep_match.group(2), ep_match.group(3)
+            row_info = dict(current_info)
+            if extra:
+                for part in re.split(r"\s*[|;,]\s*", extra):
+                    pair = _parse_account_info_line(part)
+                    if pair:
+                        row_info[pair[0]] = pair[1]
+            add_vpn(
+                current_svc,
+                current_url,
+                f"{email}:{password}",
+                {"Email": email, "Password": password},
+                row_info,
+            )
+            if len(entries) >= limit:
+                break
+            continue
+
+        info_pair = _parse_account_info_line(line)
+        if info_pair:
+            k, v = info_pair
+            kl = k.lower()
+            if kl in ("email", "mail", "user", "username", "login"):
+                if pending_email and pending_pass:
+                    add_vpn(
+                        current_svc,
+                        current_url,
+                        f"{pending_email}:{pending_pass}",
+                        {"Email": pending_email, "Password": pending_pass},
+                        current_info,
+                    )
+                    current_info = {}
+                pending_email = v
+            elif kl in ("password", "pass", "pwd"):
+                pending_pass = v
+            else:
+                current_info[k] = v
+
+            if pending_email and pending_pass:
+                add_vpn(
+                    current_svc,
+                    current_url,
+                    f"{pending_email}:{pending_pass}",
+                    {"Email": pending_email, "Password": pending_pass},
+                    current_info,
+                )
+                pending_email = None
+                pending_pass = None
+                current_info = {}
+                if len(entries) >= limit:
+                    break
+
+    if pending_email and pending_pass and len(entries) < limit:
+        add_vpn(
+            current_svc,
+            current_url,
+            f"{pending_email}:{pending_pass}",
+            {"Email": pending_email, "Password": pending_pass},
+            current_info,
+        )
+
+    return entries[:limit]
+
+
+def identify_streaming_entries(text, limit=MAX_COOKIES, source_name=""):
     # Extract Netflix entries first via existing parser, then detect other streaming providers.
     entries = []
     seen_keys = set()
@@ -593,6 +737,13 @@ def identify_streaming_entries(text, limit=MAX_COOKIES):
                 }
             )
 
+    if len(entries) < limit:
+        for vpn_entry in identify_vpn_entries(text, limit=limit - len(entries), source_name=source_name):
+            uid = f"{vpn_entry['service']}:{vpn_entry['cookie']}"
+            if uid not in seen_keys:
+                seen_keys.add(uid)
+                entries.append(vpn_entry)
+
     return entries[:limit]
 
 
@@ -634,10 +785,12 @@ def identify_streaming_entries_from_zip(zip_source, limit=MAX_COOKIES, _depth=0)
                 continue
 
             text = raw_bytes.decode("utf-8", errors="ignore")
-            if not any(k in text for k in _ALL_STREAMING_KEYS):
+            has_cookie_key = any(k in text for k in _ALL_STREAMING_KEYS)
+            has_cred = ("@" in text and (":" in text or "password" in text.lower() or "pass" in text.lower()))
+            if not has_cookie_key and not has_cred:
                 continue
 
-            for entry in identify_streaming_entries(text, limit=limit - len(found)):
+            for entry in identify_streaming_entries(text, limit=limit - len(found), source_name=info.filename):
                 uid = f"{entry['service']}:{entry['cookie']}"
                 if uid not in seen:
                     seen.add(uid)
